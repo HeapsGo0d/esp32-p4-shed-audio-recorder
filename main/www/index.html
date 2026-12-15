@@ -89,8 +89,12 @@ details.card summary { cursor: pointer; font-weight: 600; }
 
     <div class="banner" id="hotbanner" hidden>The recorder is not on your Wi-Fi. Its setup hotspot is open; fix the details under Controller below.</div>
     <div class="card level">
-      <small><span>Sound level</span><span id="leveltext"></span></small>
-      <div class="meter" role="img" aria-label="Sound level"><i id="levelbar"></i><u id="levelpeak"></u></div>
+      <small><span id="levelname0">Left microphone (ICS-43434)</span><span id="leveltext0"></span></small>
+      <div class="meter" role="img" aria-label="Left sound level"><i id="levelbar0"></i><u id="levelpeak0"></u></div>
+      <div id="level1">
+        <small style="margin-top:10px"><span>Right microphone (ICS-43434)</span><span id="leveltext1"></span></small>
+        <div class="meter" role="img" aria-label="Right sound level"><i id="levelbar1"></i><u id="levelpeak1"></u></div>
+      </div>
     </div>
     <div style="margin-top:12px"><button id="livebtn">Listen live</button> <span id="livemsg" style="color:var(--muted)"></span></div>
 
@@ -108,6 +112,20 @@ details.card summary { cursor: pointer; font-weight: 600; }
     <details class="card" id="controller">
       <summary>Controller</summary>
       <p id="ctlinfo" style="color:var(--muted);font-size:14px;margin:10px 0 0"></p>
+
+      <div class="set">
+        <h3>Microphones</h3>
+        <p>Higher gain makes quiet sounds clearer but very loud sounds distort sooner. Both microphones always share the same gain. Saving restarts the recorder, which stops recording for a few seconds.</p>
+        <div class="row">
+          <select id="micsrc" aria-label="Microphones in use">
+            <option value="1">2 × ICS-43434 external microphones (stereo)</option>
+            <option value="0">On-board MSM261DGT003 microphone (mono)</option>
+          </select>
+          <select id="micgain" aria-label="Gain"></select>
+          <button id="micsave">Save and restart</button>
+        </div>
+        <div class="msg" id="micmsg"></div>
+      </div>
 
       <div class="set">
         <h3>Wi-Fi network</h3>
@@ -195,6 +213,27 @@ $('authform').onsubmit = async e => {
 const say = (id, text, bad) => { $(id).textContent = text; $(id).style.color = bad ? 'var(--warn)' : 'var(--muted)'; };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// Gain choices: each 6 dB step halves the loudest sound that records cleanly (120 dB SPL at 0 dB).
+for (let g = 0; g <= 48; g += 6) $('micgain').add(new Option(`Gain +${g} dB (clean up to about ${120 - g} dB)`, g));
+async function loadMic() {
+  const m = await api('/api/mic');
+  $('micsrc').value = m.external ? '1' : '0';
+  $('micgain').value = m.gain_db;
+  $('micgain').disabled = !m.external;
+  say('micmsg', m.external && m.clipped ? `${m.clipped} samples have distorted since the recorder started.` : '');
+}
+$('micsrc').onchange = () => { $('micgain').disabled = $('micsrc').value !== '1'; };
+$('micsave').onclick = async () => {
+  if (!confirm('Save the microphone settings and restart the recorder?')) return;
+  try {
+    await api(`/api/mic?external=${$('micsrc').value}&gain=${$('micgain').value}`, { method: 'POST' });
+  } catch (e) { say('micmsg', e.message, true); return; }
+  say('micmsg', 'Restarting…');
+  const s = await waitForReturn();
+  say('micmsg', s ? 'Saved. The recorder is back and ' + (s.recording ? 'recording.' : 'NOT recording.') : 'The recorder has not come back yet.', !s || !s.recording);
+  if (s) loadMic().catch(() => {});
+};
+
 async function loadWifi(scan) {
   const w = await api('/api/wifi' + (scan ? '?scan=1' : ''));
   $('hname').textContent = w.hotspot_name;
@@ -207,7 +246,7 @@ async function loadWifi(scan) {
     for (const n of w.networks) sel.add(new Option(`${n.ssid}  (${signalWord(n.rssi)})`, n.ssid));
   }
 }
-$('controller').addEventListener('toggle', () => { if ($('controller').open) loadWifi(true).catch(() => {}); });
+$('controller').addEventListener('toggle', () => { if ($('controller').open) { loadMic().catch(() => {}); loadWifi(true).catch(() => {}); } });
 $('wscan').onclick = () => { $('wnets').innerHTML = '<option>Looking for networks…</option>'; loadWifi(true).catch(() => {}); };
 $('wnets').onchange = () => { if ($('wnets').value) { $('wssid').value = $('wnets').value; $('wpass').focus(); } };
 
@@ -397,9 +436,13 @@ async function refreshLevel() {
   if ($('app').hidden || document.hidden) return;
   const l = await api('/api/level');
   const pct = db => Math.max(0, Math.min(100, (db + 60) / 60 * 100));
-  $('levelbar').style.width = pct(l.rms_db) + '%';
-  $('levelpeak').style.left = `calc(${pct(l.peak_db)}% - 2px)`;
-  $('leveltext').textContent = `${l.rms_db.toFixed(0)} dB average, ${l.peak_db.toFixed(0)} dB peak`;
+  $('level1').hidden = !l.stereo;                 // the on-board mic is a single microphone
+  $('levelname0').textContent = l.stereo ? 'Left microphone (ICS-43434)' : 'On-board microphone (MSM261DGT003)';
+  for (const ch of l.stereo ? [0, 1] : [0]) {
+    $('levelbar' + ch).style.width = pct(l.rms_db[ch]) + '%';
+    $('levelpeak' + ch).style.left = `calc(${pct(l.peak_db[ch])}% - 2px)`;
+    $('leveltext' + ch).textContent = `${l.rms_db[ch].toFixed(0)} dB average, ${l.peak_db[ch].toFixed(0)} dB peak`;
+  }
 }
 setInterval(() => refreshLevel().catch(() => {}), 500);
 

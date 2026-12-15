@@ -21,7 +21,7 @@ typedef struct {
     uint32_t write_errors;
     uint32_t max_write_ms;           // slowest single card write since boot
     size_t ring_used, ring_high_water, ring_size;
-    int16_t level_peak, level_rms;   // sound level over roughly the last second (16-bit sample scale)
+    int16_t level_peak[2], level_rms[2];   // sound level per channel over roughly the last second (16-bit scale)
     uint32_t card_total_mb, card_free_mb;
 } recorder_status_t;
 

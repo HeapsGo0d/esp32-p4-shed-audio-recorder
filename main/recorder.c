@@ -91,7 +91,7 @@ static uint64_t s_frames_written;
 static uint32_t s_boot_count, s_file_seq;
 static pending_t s_pending[MAX_PENDING];
 static int s_n_pending;
-static float s_mean_square;
+static float s_mean_square[AUDIO_CHANNELS];
 static volatile StreamBufferHandle_t s_live_sink;
 
 // ---- WAV header -------------------------------------------------------------
@@ -379,20 +379,23 @@ static void capture_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        // Sound level for the meter: peak falls back slowly, RMS is smoothed over about a second.
-        int32_t peak = 0;
-        uint64_t sum = 0;
-        for (int i = 0; i < CAPTURE_FRAMES * AUDIO_CHANNELS; i += AUDIO_CHANNELS) {
-            int32_t a = block[i] < 0 ? -block[i] : block[i];
-            if (a > peak) {
-                peak = a;
+        // Sound level for the meters, one per channel: the peak falls back slowly,
+        // the average is smoothed over about a second.
+        for (int ch = 0; ch < AUDIO_CHANNELS; ch++) {
+            int32_t peak = 0;
+            uint64_t sum = 0;
+            for (int i = ch; i < CAPTURE_FRAMES * AUDIO_CHANNELS; i += AUDIO_CHANNELS) {
+                int32_t a = block[i] < 0 ? -block[i] : block[i];
+                if (a > peak) {
+                    peak = a;
+                }
+                sum += (uint64_t)(a * a);
             }
-            sum += (uint64_t)(a * a);
+            s_mean_square[ch] = s_mean_square[ch] * 0.95f + (float)(sum / CAPTURE_FRAMES) * 0.05f;
+            int32_t held = s_st.level_peak[ch] * 97 / 100;
+            s_st.level_peak[ch] = peak > held ? (peak > 32767 ? 32767 : peak) : held;
+            s_st.level_rms[ch] = (int16_t)sqrtf(s_mean_square[ch]);
         }
-        s_mean_square = s_mean_square * 0.95f + (float)(sum / CAPTURE_FRAMES) * 0.05f;
-        int32_t held = s_st.level_peak * 97 / 100;
-        s_st.level_peak = peak > held ? (peak > 32767 ? 32767 : peak) : held;
-        s_st.level_rms = (int16_t)sqrtf(s_mean_square);
         StreamBufferHandle_t sink = s_live_sink;
         if (sink) {
             static int16_t mono[CAPTURE_FRAMES];

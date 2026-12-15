@@ -6,7 +6,7 @@
 #define BOARD_SD_LDO_CHANNEL   4    // on-chip LDO feeding the SD IO rail and pull-ups
 #define SD_MOUNT_POINT         "/sdcard"
 
-// On-board PDM microphone (mono). Stand-in until the two ICS-43434 I2S mics are wired.
+// On-board PDM microphone (MEMSensing MSM261DGT003, mono). Stand-in until the two ICS-43434 I2S mics are wired.
 #define BOARD_PDM_CLK_GPIO     12
 #define BOARD_PDM_DATA_GPIO    9
 

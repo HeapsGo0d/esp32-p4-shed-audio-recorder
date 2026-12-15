@@ -8,6 +8,7 @@
 #include "board.h"
 #include "clock.h"
 #include "live.h"
+#include "audio_src.h"
 #include "net.h"
 #include "ota.h"
 #include "recorder.h"
@@ -259,8 +260,10 @@ static esp_err_t h_level(httpd_req_t *req)
     REQUIRE_AUTH(req);
     recorder_status_t r;
     recorder_get_status(&r);
-    char out[64];
-    snprintf(out, sizeof(out), "{\"peak_db\":%.1f,\"rms_db\":%.1f}", to_db(r.level_peak), to_db(r.level_rms));
+    char out[120];
+    snprintf(out, sizeof(out), "{\"stereo\":%s,\"peak_db\":[%.1f,%.1f],\"rms_db\":[%.1f,%.1f]}",
+             audio_src_external() ? "true" : "false", to_db(r.level_peak[0]), to_db(r.level_peak[1]),
+             to_db(r.level_rms[0]), to_db(r.level_rms[1]));
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, out);
 }
@@ -709,6 +712,49 @@ static esp_err_t h_rec_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+// ---- microphone settings ---------------------------------------------------------------
+
+// GET /api/mic -> which microphones are in use, the gain, and what the external mics are delivering
+static esp_err_t h_mic_get(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    audio_raw_stats_t a;
+    audio_src_raw_stats(&a);
+    char out[420];
+    snprintf(out, sizeof(out),
+        "{\"external\":%s,\"gain_db\":%d,\"peak\":[%d,%d],\"rms\":[%d,%d],\"mean\":[%d,%d],"
+        "\"zero_permille\":[%u,%u],\"low8_nonzero_permille\":%u,\"clipped\":%u}",
+        audio_src_external() ? "true" : "false", audio_src_gain_db(),
+        (int)a.peak[0], (int)a.peak[1], (int)a.rms[0], (int)a.rms[1], (int)a.mean[0], (int)a.mean[1],
+        (unsigned)a.zero_permille[0], (unsigned)a.zero_permille[1], (unsigned)a.low8_nonzero_permille,
+        (unsigned)a.clipped);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+static void restart_task(void *arg);
+
+// POST /api/mic?external=1&gain=24 -> save and restart to apply
+static esp_err_t h_mic_post(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[48], v[8];
+    int external = audio_src_external(), gain = audio_src_gain_db();
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "external", v, sizeof(v)) == ESP_OK) {
+            external = atoi(v) != 0;
+        }
+        if (httpd_query_key_value(q, "gain", v, sizeof(v)) == ESP_OK) {
+            gain = atoi(v);
+        }
+    }
+    if (audio_src_save(external, gain) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "gain must be 0 to 48 in steps of 6");
+    }
+    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 // ---- Wi-Fi settings -------------------------------------------------------------------
 
 // Escape a string for JSON (network names can contain quotes and backslashes).
@@ -871,6 +917,8 @@ void web_start(void)
         { .uri = "/api/clip", .method = HTTP_GET, .handler = h_rec_get },
         { .uri = "/api/format", .method = HTTP_POST, .handler = h_format },
         { .uri = "/api/restart", .method = HTTP_POST, .handler = h_restart },
+        { .uri = "/api/mic", .method = HTTP_GET, .handler = h_mic_get },
+        { .uri = "/api/mic", .method = HTTP_POST, .handler = h_mic_post },
         { .uri = "/api/wifi", .method = HTTP_GET, .handler = h_wifi_get },
         { .uri = "/api/wifi", .method = HTTP_POST, .handler = h_wifi_post },
         { .uri = "/rec/*", .method = HTTP_GET, .handler = h_rec_get },

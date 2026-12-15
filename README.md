@@ -2,13 +2,13 @@
 
 A standalone recorder for a shed: it records continuously to a microSD card and serves a password-protected web page on the local network for listening, downloading and settings. No cloud, no app.
 
-**Status (15 December 2026):** work in progress. Recording, the web page, live listening and firmware updates over Wi-Fi all work on the bench, using the board's small on-board microphone as a stand-in. The two external microphones, an overnight soak and the speech-enhancement experiments are still to come.
+**Status (15 December 2026):** work in progress. Recording, the web page, live listening and firmware updates over Wi-Fi all work on the bench, and the two external microphones are wired and recording in stereo. An overnight soak and the speech-enhancement experiments are still to come.
 
 ## Hardware
 
 - **Board:** DFRobot FireBeetle 2 ESP32-P4 (DFR1237). ESP32-P4 rev 1.3, 16 MB flash, 32 MB PSRAM, with an on-board ESP32-C6 for Wi-Fi (2.4 GHz only).
 - **Storage:** microSD, formatted FAT32 (exFAT is not supported). A 128 GB card holds about a week of 48 kHz 16-bit stereo WAV.
-- **Microphones (planned):** two Adafruit ICS-43434 I2S breakouts on GPIO20 (BCLK), GPIO21 (WS) and GPIO22 (DIN).
+- **Microphones:** two Adafruit ICS-43434 I2S breakouts, 50 mm apart, on GPIO20 (BCLK), GPIO21 (WS) and GPIO22 (DIN). SEL is tied to GND on the left mic and 3V on the right. The on-board MSM261DGT003 mic can be selected instead from the web page.
 
 ## What it does
 
@@ -16,7 +16,8 @@ A standalone recorder for a shed: it records continuously to a microSD card and 
 - **Survives power loss:** an interrupted file is repaired on the next start, losing at most the last five seconds.
 - **Manages space:** deletes the oldest unprotected recordings when the card fills.
 - **Web page** at `http://sound.local`: status, sound level meter, play or download any recording (seeking works, including on iPhone), jump to a time of day, download a clip between two times, protect or delete files, and listen live.
-- **Controller settings:** change Wi-Fi network, restart, and update firmware from the browser. A new firmware is kept only if it starts recording; otherwise the previous one returns.
+- **Sound level meters:** one per microphone.
+- **Controller settings:** choose the microphones and their gain, change Wi-Fi network, restart, and update firmware from the browser. A new firmware is kept only if it starts recording; otherwise the previous one returns.
 - **Setup hotspot:** if the recorder can't reach Wi-Fi for a minute it opens "Sound Recorder Setup" (page at `http://192.168.4.1`) so the Wi-Fi details can be fixed from a phone.
 
 ## Building
