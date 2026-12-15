@@ -1,0 +1,886 @@
+// Local web interface.
+//
+// Everything except the page shell and the login/setup calls needs a session
+// cookie. Recordings are served with HTTP Range support (iPhone Safari will not
+// play audio without it) from worker tasks, so a long download never blocks the
+// rest of the interface.
+#include "web.h"
+#include "board.h"
+#include "clock.h"
+#include "live.h"
+#include "net.h"
+#include "ota.h"
+#include "recorder.h"
+#include "stress.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mbedtls/sha256.h"
+#include "nvs.h"
+
+static const char *TAG = "web";
+
+#define REC_ROOT       SD_MOUNT_POINT "/rec"
+#define MAX_SESSIONS   4
+#define TOKEN_LEN      32                     // hex characters
+#define MAX_DOWNLOADS  3
+#define SEND_CHUNK     (32 * 1024)
+
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[] asm("_binary_index_html_end");
+
+// ---- password and sessions (kept in NVS so a restart does not log anyone out) ----
+
+static struct {
+    bool has_password;
+    uint8_t salt[16], hash[32];
+    char sessions[MAX_SESSIONS][TOKEN_LEN + 1];
+    uint8_t next;
+} s_auth;
+
+static SemaphoreHandle_t s_download_slots;
+
+static void auth_save(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("web", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_blob(nvs, "auth", &s_auth, sizeof(s_auth));
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
+static void auth_load(void)
+{
+    nvs_handle_t nvs;
+    size_t len = sizeof(s_auth);
+    if (nvs_open("web", NVS_READONLY, &nvs) == ESP_OK) {
+        if (nvs_get_blob(nvs, "auth", &s_auth, &len) != ESP_OK || len != sizeof(s_auth)) {
+            memset(&s_auth, 0, sizeof(s_auth));
+        }
+        nvs_close(nvs);
+    }
+}
+
+static void hash_password(const char *pw, const uint8_t *salt, uint8_t *out)
+{
+    mbedtls_sha256_context c;
+    mbedtls_sha256_init(&c);
+    mbedtls_sha256_starts(&c, 0);
+    mbedtls_sha256_update(&c, salt, 16);
+    mbedtls_sha256_update(&c, (const uint8_t *)pw, strlen(pw));
+    mbedtls_sha256_finish(&c, out);
+    mbedtls_sha256_free(&c);
+}
+
+static bool authed(httpd_req_t *req)
+{
+    char sid[TOKEN_LEN + 1];
+    size_t len = sizeof(sid);
+    if (httpd_req_get_cookie_val(req, "sid", sid, &len) != ESP_OK || strlen(sid) != TOKEN_LEN) {
+        return false;
+    }
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (strcmp(sid, s_auth.sessions[i]) == 0) {
+            return true;
+        }
+    }
+#ifdef CONFIG_SHED_TEST_SESSION
+    // Test builds only: a fixed session so automated checks need no password.
+    if (strlen(CONFIG_SHED_TEST_SESSION) == TOKEN_LEN && strcmp(sid, CONFIG_SHED_TEST_SESSION) == 0) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static esp_err_t deny(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "401 Unauthorized");
+    return httpd_resp_sendstr(req, "login required\n");
+}
+
+#define REQUIRE_AUTH(req) do { if (!authed(req)) { return deny(req); } } while (0)
+
+static esp_err_t start_session(httpd_req_t *req)
+{
+    uint8_t raw[TOKEN_LEN / 2];
+    esp_fill_random(raw, sizeof(raw));
+    char *tok = s_auth.sessions[s_auth.next];
+    for (size_t i = 0; i < sizeof(raw); i++) {
+        sprintf(tok + i * 2, "%02x", raw[i]);
+    }
+    s_auth.next = (s_auth.next + 1) % MAX_SESSIONS;
+    auth_save();
+    char cookie[96];
+    snprintf(cookie, sizeof(cookie), "sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000", tok);
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+static int read_body(httpd_req_t *req, char *buf, size_t len)
+{
+    if (req->content_len == 0 || req->content_len >= len) {
+        return -1;
+    }
+    int got = 0;
+    while (got < (int)req->content_len) {
+        int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r <= 0) {
+            return -1;
+        }
+        got += r;
+    }
+    buf[got] = 0;
+    return got;
+}
+
+// POST /api/setup (first visit only) and POST /api/login: body is the password as plain text.
+static esp_err_t h_setup(httpd_req_t *req)
+{
+    char pw[80];
+    if (s_auth.has_password) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a password is already set");
+    }
+    if (read_body(req, pw, sizeof(pw)) < 8) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "password must be 8 to 79 characters");
+    }
+    esp_fill_random(s_auth.salt, sizeof(s_auth.salt));
+    hash_password(pw, s_auth.salt, s_auth.hash);
+    s_auth.has_password = true;
+    ESP_LOGW(TAG, "web password set");
+    return start_session(req);
+}
+
+static esp_err_t h_login(httpd_req_t *req)
+{
+    char pw[80];
+    uint8_t h[32];
+    if (!s_auth.has_password || read_body(req, pw, sizeof(pw)) < 1) {
+        return deny(req);
+    }
+    hash_password(pw, s_auth.salt, h);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) {
+        diff |= h[i] ^ s_auth.hash[i];
+    }
+    if (diff) {
+        vTaskDelay(pdMS_TO_TICKS(1500));                      // slow down guessing
+        return deny(req);
+    }
+    return start_session(req);
+}
+
+static esp_err_t h_logout(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    memset(s_auth.sessions, 0, sizeof(s_auth.sessions));      // signs out every device
+    auth_save();
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// GET /api/session: tells the page which screen to show.
+static esp_err_t h_session(httpd_req_t *req)
+{
+    char out[64];
+    snprintf(out, sizeof(out), "{\"setup\":%s,\"authed\":%s}",
+             s_auth.has_password ? "false" : "true", authed(req) ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t h_index(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    return httpd_resp_send(req, index_html_start, index_html_end - index_html_start - 1);   // minus the trailing NUL
+}
+
+// ---- status -------------------------------------------------------------------
+
+static esp_err_t h_status(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    recorder_status_t r;
+    recorder_get_status(&r);
+    char now[40] = "";
+    if (clock_is_synced()) {
+        time_t t = time(NULL);
+        struct tm tm;
+        localtime_r(&t, &tm);
+        strftime(now, sizeof(now), "%Y-%m-%d %H:%M:%S %z", &tm);
+    }
+    const char *cur = r.current_file[0] ? r.current_file + strlen(REC_ROOT) + 1 : "";
+    char *out = malloc(1280);
+    snprintf(out, 1280,
+        "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,"
+        "\"current_file\":\"%s\",\"current_file_s\":%.1f,\"captured_s\":%u,"
+        "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
+        "\"overrun_frames\":%u,\"write_errors\":%u,\"max_write_ms\":%u,"
+        "\"buffer_used_kb\":%u,\"buffer_high_water_kb\":%u,\"buffer_size_kb\":%u,"
+        "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
+        "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
+        "\"build\":\"%s\",\"free_heap_kb\":%u}",
+        esp_timer_get_time() / 1000000, now, r.running ? "true" : "false",
+        cur, r.current_bytes / (double)REC_BYTES_PER_SECOND, (unsigned)r.seconds_captured,
+        r.total_bytes / 1048576.0, (unsigned)r.files_started, (unsigned)r.files_completed, (unsigned)r.files_deleted,
+        (unsigned)r.overrun_frames, (unsigned)r.write_errors, (unsigned)r.max_write_ms,
+        (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
+        (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
+        net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
+        ota_build(), (unsigned)(esp_get_free_heap_size() / 1024));
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, out);
+    free(out);
+    return err;
+}
+
+static float to_db(int v) { return v > 0 ? 20.0f * log10f(v / 32768.0f) : -96.0f; }
+
+// GET /api/level: small and quick, polled a few times a second for the meter.
+static esp_err_t h_level(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    recorder_status_t r;
+    recorder_get_status(&r);
+    char out[64];
+    snprintf(out, sizeof(out), "{\"peak_db\":%.1f,\"rms_db\":%.1f}", to_db(r.level_peak), to_db(r.level_rms));
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+// ---- recordings: listing ----------------------------------------------------------
+
+static bool is_wav(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 4 && strcmp(name + n - 4, ".wav") == 0;
+}
+
+// Only names the recorder itself creates are accepted: no "..", no odd characters.
+static bool safe_name(const char *s)
+{
+    if (!*s || strstr(s, "..")) {
+        return false;
+    }
+    for (; *s; s++) {
+        if (!isalnum((unsigned char)*s) && !strchr("_+-.", *s)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// GET /api/days -> [{"day":"2026-12-15","files":12}, ...]
+static esp_err_t h_days(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr_chunk(req, "[");
+    DIR *root = opendir(REC_ROOT);
+    struct dirent *d;
+    bool first = true;
+    while (root && (d = readdir(root)) != NULL) {
+        if (d->d_type != DT_DIR) {
+            continue;
+        }
+        char path[300], item[96];
+        int files = 0;
+        snprintf(path, sizeof(path), REC_ROOT "/%s", d->d_name);
+        DIR *sub = opendir(path);
+        struct dirent *f;
+        while (sub && (f = readdir(sub)) != NULL) {
+            files += is_wav(f->d_name);
+        }
+        if (sub) {
+            closedir(sub);
+        }
+        if (files == 0 || !safe_name(d->d_name)) {
+            continue;
+        }
+        snprintf(item, sizeof(item), "%s{\"day\":\"%.20s\",\"files\":%d}", first ? "" : ",", d->d_name, files);
+        httpd_resp_sendstr_chunk(req, item);
+        first = false;
+    }
+    if (root) {
+        closedir(root);
+    }
+    httpd_resp_sendstr_chunk(req, "]");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+// GET /api/list?day=2026-12-15 -> [{"name":..,"seconds":..,"mb":..,"protected":..,"recording":..}, ...]
+static esp_err_t h_list(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[64], day[24] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "day", day, sizeof(day)) != ESP_OK || !safe_name(day)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad day");
+    }
+    recorder_status_t r;
+    recorder_get_status(&r);
+    char dir[64];
+    snprintf(dir, sizeof(dir), REC_ROOT "/%s", day);
+    DIR *d = opendir(dir);
+    if (!d) {
+        return httpd_resp_send_404(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr_chunk(req, "[");
+    struct dirent *f;
+    bool first = true;
+    while ((f = readdir(d)) != NULL) {
+        if (!is_wav(f->d_name) || !safe_name(f->d_name)) {
+            continue;
+        }
+        char path[400], keep[410], item[200];
+        struct stat st = { 0 }, ks;
+        snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
+        snprintf(keep, sizeof(keep), "%s.keep", path);
+        stat(path, &st);
+        bool recording = strcmp(path, r.current_file) == 0;
+        uint32_t data = recording ? r.current_bytes : (st.st_size > REC_WAV_HEADER ? st.st_size - REC_WAV_HEADER : 0);
+        snprintf(item, sizeof(item), "%s{\"name\":\"%.60s\",\"seconds\":%.1f,\"mb\":%.1f,\"protected\":%s,\"recording\":%s}",
+                 first ? "" : ",", f->d_name, data / (double)REC_BYTES_PER_SECOND, data / 1048576.0,
+                 stat(keep, &ks) == 0 ? "true" : "false", recording ? "true" : "false");
+        httpd_resp_sendstr_chunk(req, item);
+        first = false;
+    }
+    closedir(d);
+    httpd_resp_sendstr_chunk(req, "]");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+// Turn /rec/<day>/<file>[?...] into a card path, refusing anything unexpected.
+static bool rec_path(const char *uri, char *out, size_t len)
+{
+    char tmp[128];
+    strlcpy(tmp, uri, sizeof(tmp));
+    char *q = strchr(tmp, '?');
+    if (q) {
+        *q = 0;
+    }
+    if (strncmp(tmp, "/rec/", 5) != 0) {
+        return false;
+    }
+    char *day = tmp + 5, *slash = strchr(day, '/');
+    if (!slash) {
+        return false;
+    }
+    *slash = 0;
+    if (!safe_name(day) || !safe_name(slash + 1) || !is_wav(slash + 1)) {
+        return false;
+    }
+    snprintf(out, len, REC_ROOT "/%s/%s", day, slash + 1);
+    return true;
+}
+
+// POST /rec/<day>/<file>?protect=1|0  or  ?delete=1
+static esp_err_t h_rec_post(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char path[160], keep[170], q[32], v[4];
+    if (!rec_path(req->uri, path, sizeof(path)) || httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    snprintf(keep, sizeof(keep), "%s.keep", path);
+    recorder_status_t r;
+    recorder_get_status(&r);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return httpd_resp_send_404(req);
+    }
+    if (httpd_query_key_value(q, "protect", v, sizeof(v)) == ESP_OK) {
+        if (v[0] == '1') {
+            int fd = open(keep, O_WRONLY | O_CREAT, 0664);
+            if (fd >= 0) {
+                close(fd);
+            }
+        } else {
+            unlink(keep);
+        }
+    } else if (httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
+        if (strcmp(path, r.current_file) == 0) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "that file is being recorded");
+        }
+        if (stat(keep, &st) == 0) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "unprotect it first");
+        }
+        unlink(path);
+    } else {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// ---- recordings: download and playback --------------------------------------------
+
+static bool send_all(httpd_req_t *req, const char *buf, size_t len)
+{
+    while (len > 0) {
+        int n = httpd_send(req, buf, len);
+        if (n <= 0) {
+            return false;
+        }
+        buf += n;
+        len -= n;
+    }
+    return true;
+}
+
+static void serve_recording(httpd_req_t *req)
+{
+    char path[160];
+    struct stat st;
+    if (!rec_path(req->uri, path, sizeof(path)) || stat(path, &st) != 0) {
+        httpd_resp_send_404(req);
+        return;
+    }
+    // The file being recorded is preallocated at full size; serve only the audio
+    // written so far, behind a header that describes exactly that much.
+    recorder_status_t r;
+    recorder_get_status(&r);
+    bool live = strcmp(path, r.current_file) == 0;
+    uint8_t live_header[REC_WAV_HEADER];
+    int64_t total = st.st_size;
+    if (live) {
+        uint32_t data = r.current_bytes - r.current_bytes % REC_BYTES_PER_FRAME;
+        recorder_wav_header(live_header, data);
+        total = REC_WAV_HEADER + data;
+    }
+
+    int64_t first = 0, last = total - 1;
+    char range[64];
+    bool partial = httpd_req_get_hdr_value_str(req, "Range", range, sizeof(range)) == ESP_OK &&
+                   strncmp(range, "bytes=", 6) == 0;
+    if (partial) {
+        char *spec = range + 6, *dash = strchr(spec, '-');
+        if (!dash) {
+            partial = false;
+        } else if (dash == spec) {                            // "-N": the last N bytes
+            first = total - atoll(dash + 1);
+        } else {
+            first = atoll(spec);
+            if (dash[1]) {
+                last = atoll(dash + 1);
+            }
+        }
+        if (last >= total) {
+            last = total - 1;
+        }
+        if (first < 0) {
+            first = 0;
+        }
+        if (partial && first > last) {
+            char h[160];
+            int n = snprintf(h, sizeof(h), "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\n"
+                             "Content-Length: 0\r\n\r\n", (long long)total);
+            send_all(req, h, n);
+            return;
+        }
+    }
+
+    const char *name = strrchr(path, '/') + 1;
+    char q[16], hdr[420];
+    bool download = httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "dl=1");
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %s\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\n",
+        partial ? "206 Partial Content" : "200 OK", (long long)(last - first + 1));
+    if (partial) {
+        n += snprintf(hdr + n, sizeof(hdr) - n, "Content-Range: bytes %lld-%lld/%lld\r\n",
+                      (long long)first, (long long)last, (long long)total);
+    }
+    if (download) {
+        n += snprintf(hdr + n, sizeof(hdr) - n, "Content-Disposition: attachment; filename=\"%s\"\r\n", name);
+    }
+    n += snprintf(hdr + n, sizeof(hdr) - n, "Cache-Control: private, max-age=%d\r\n\r\n", live ? 0 : 86400);
+
+    int fd = open(path, O_RDONLY);
+    uint8_t *buf = heap_caps_aligned_alloc(64, SEND_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (fd < 0 || !buf || !send_all(req, hdr, n)) {
+        goto done;
+    }
+    // Read from a sector boundary so card reads stay aligned whatever the range asks for.
+    int64_t pos = first - first % 512;
+    lseek(fd, pos, SEEK_SET);
+    while (pos <= last) {
+        ssize_t got = read(fd, buf, SEND_CHUNK);
+        if (got <= 0) {
+            break;
+        }
+        if (live && pos < REC_WAV_HEADER) {
+            memcpy(buf, live_header + pos, REC_WAV_HEADER - pos);
+        }
+        int64_t from = first > pos ? first - pos : 0;
+        int64_t to = (last + 1 - pos) < got ? (last + 1 - pos) : got;
+        if (to > from && !send_all(req, (char *)buf + from, to - from)) {
+            break;                                            // browser closed the connection
+        }
+        pos += got;
+    }
+done:
+    if (fd >= 0) {
+        close(fd);
+    }
+    free(buf);
+}
+
+// ---- recordings: a clip cut from one or more files ---------------------------------------
+
+#define MAX_CLIP_SECONDS 3600
+#define MAX_CLIP_PARTS   48
+
+typedef struct {
+    char name[40];
+    int start_s;                               // seconds after midnight, from the file name
+    uint32_t data_bytes;
+} clip_file_t;
+
+static int by_start(const void *a, const void *b)
+{
+    return ((const clip_file_t *)a)->start_s - ((const clip_file_t *)b)->start_s;
+}
+
+// GET /api/clip?day=2026-12-15&start=52320&len=480 (start: seconds after midnight)
+// Sends one WAV holding whatever was recorded in that window. Gaps between files
+// (a restart, say) are simply closed up.
+static void serve_clip(httpd_req_t *req)
+{
+    char q[96], day[24] = "", v[12];
+    int start = -1, len = 0;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "day", day, sizeof(day));
+        if (httpd_query_key_value(q, "start", v, sizeof(v)) == ESP_OK) {
+            start = atoi(v);
+        }
+        if (httpd_query_key_value(q, "len", v, sizeof(v)) == ESP_OK) {
+            len = atoi(v);
+        }
+    }
+    if (!safe_name(day) || !isdigit((unsigned char)day[0]) || start < 0 || start >= 86400 ||
+        len < 1 || len > MAX_CLIP_SECONDS) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "clips are 1 second to 1 hour within one day");
+        return;
+    }
+    recorder_status_t r;
+    recorder_get_status(&r);
+    char dir[64];
+    snprintf(dir, sizeof(dir), REC_ROOT "/%s", day);
+    clip_file_t *files = calloc(MAX_CLIP_PARTS, sizeof(clip_file_t));
+    uint8_t *buf = heap_caps_aligned_alloc(64, SEND_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    DIR *d = opendir(dir);
+    int n = 0;
+    struct dirent *f;
+    while (files && d && (f = readdir(d)) != NULL && n < MAX_CLIP_PARTS) {
+        // Names look like 20261215T143200+1030.wav: the clock time is at offset 9.
+        if (!is_wav(f->d_name) || strlen(f->d_name) < 15 || f->d_name[8] != 'T') {
+            continue;
+        }
+        int hh = 0, mm = 0, ss = 0;
+        if (sscanf(f->d_name + 9, "%2d%2d%2d", &hh, &mm, &ss) != 3) {
+            continue;
+        }
+        char path[400];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
+        if (stat(path, &st) != 0) {
+            continue;
+        }
+        uint32_t data = strcmp(path, r.current_file) == 0 ? r.current_bytes
+                        : (st.st_size > REC_WAV_HEADER ? st.st_size - REC_WAV_HEADER : 0);
+        int begin = hh * 3600 + mm * 60 + ss;
+        if (begin >= start + len || begin + (int)(data / REC_BYTES_PER_SECOND) <= start) {
+            continue;                           // entirely outside the window
+        }
+        strlcpy(files[n].name, f->d_name, sizeof(files[n].name));
+        files[n].start_s = begin;
+        files[n++].data_bytes = data - data % REC_BYTES_PER_FRAME;
+    }
+    if (d) {
+        closedir(d);
+    }
+    if (!files || !buf) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        goto done;
+    }
+    qsort(files, n, sizeof(clip_file_t), by_start);
+
+    // Work out which bytes of each file fall in the window. Whole seconds keep every
+    // read on a sector boundary (one second is 375 sectors).
+    uint32_t total = 0;
+    int64_t from[MAX_CLIP_PARTS], count[MAX_CLIP_PARTS];
+    for (int i = 0; i < n; i++) {
+        int skip = start > files[i].start_s ? start - files[i].start_s : 0;
+        int64_t a = (int64_t)skip * REC_BYTES_PER_SECOND;
+        int64_t b = (int64_t)(start + len - files[i].start_s) * REC_BYTES_PER_SECOND;
+        if (b > files[i].data_bytes) {
+            b = files[i].data_bytes;
+        }
+        from[i] = a;
+        count[i] = b > a ? b - a : 0;
+        total += count[i];
+    }
+    if (total == 0) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "nothing was recorded in that time");
+        goto done;
+    }
+
+    uint8_t wav[REC_WAV_HEADER];
+    recorder_wav_header(wav, total);
+    char hdr[300];
+    int h = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: %u\r\n"
+        "Content-Disposition: attachment; filename=\"sound_%s_%02d%02d%02d_%ds.wav\"\r\n\r\n",
+        (unsigned)(REC_WAV_HEADER + total), day, start / 3600, start / 60 % 60, start % 60, len);
+    bool ok = send_all(req, hdr, h) && send_all(req, (char *)wav, sizeof(wav));
+    for (int i = 0; ok && i < n; i++) {
+        char path[120];
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i].name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            ok = false;
+            break;
+        }
+        lseek(fd, REC_WAV_HEADER + from[i], SEEK_SET);
+        int64_t left = count[i];
+        while (ok && left > 0) {
+            ssize_t got = read(fd, buf, left < SEND_CHUNK ? left : SEND_CHUNK);
+            ok = got > 0 && send_all(req, (char *)buf, got);
+            left -= got;
+        }
+        close(fd);
+    }
+    if (!ok) {
+        // The length was already promised, so the only honest way to fail is to drop the connection.
+        httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    }
+done:
+    free(files);
+    free(buf);
+}
+
+static void download_task(void *arg)
+{
+    httpd_req_t *req = arg;
+    if (strncmp(req->uri, "/api/clip", 9) == 0) {
+        serve_clip(req);
+    } else {
+        serve_recording(req);
+    }
+    httpd_req_async_handler_complete(req);
+    xSemaphoreGive(s_download_slots);
+    vTaskDelete(NULL);
+}
+
+// GET /rec/<day>/<file> and GET /api/clip: handed to a worker so the server stays responsive.
+static esp_err_t h_rec_get(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    if (xSemaphoreTake(s_download_slots, 0) != pdTRUE) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "too many downloads at once\n");
+    }
+    httpd_req_t *copy = NULL;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK ||
+        xTaskCreatePinnedToCore(download_task, "download", 6144, copy, 5, NULL, 0) != pdPASS) {
+        if (copy) {
+            httpd_req_async_handler_complete(copy);
+        }
+        xSemaphoreGive(s_download_slots);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+// ---- Wi-Fi settings -------------------------------------------------------------------
+
+// Escape a string for JSON (network names can contain quotes and backslashes).
+static void json_str(char *out, size_t len, const char *in)
+{
+    size_t n = 0;
+    for (; *in && n + 7 < len; in++) {
+        unsigned char c = *in;
+        if (c == '"' || c == '\\') {
+            out[n++] = '\\';
+            out[n++] = c;
+        } else if (c < 0x20) {
+            n += snprintf(out + n, len - n, "\\u%04x", c);
+        } else {
+            out[n++] = c;
+        }
+    }
+    out[n] = 0;
+}
+
+// GET /api/wifi -> current network, hotspot details, and networks in range
+static esp_err_t h_wifi_get(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[16], esc[80], item[256];
+    bool scan = httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "scan=1");
+    httpd_resp_set_type(req, "application/json");
+    json_str(esc, sizeof(esc), net_ssid());
+    snprintf(item, sizeof(item), "{\"ssid\":\"%s\",\"hotspot_name\":\"" NET_HOTSPOT_NAME "\",\"hotspot_password\":\"%s\",\"networks\":[",
+             esc, net_hotspot_password());
+    httpd_resp_sendstr_chunk(req, item);
+    if (scan) {
+        net_ap_t *aps = calloc(16, sizeof(net_ap_t));
+        int n = aps ? net_scan(aps, 16) : 0;
+        for (int i = 0; i < n; i++) {
+            json_str(esc, sizeof(esc), aps[i].ssid);
+            snprintf(item, sizeof(item), "%s{\"ssid\":\"%s\",\"rssi\":%d}", i ? "," : "", esc, aps[i].rssi);
+            httpd_resp_sendstr_chunk(req, item);
+        }
+        free(aps);
+    }
+    httpd_resp_sendstr_chunk(req, "]}");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+// POST /api/wifi with two lines: network name, then password.
+// POST /api/wifi?hotspot=1 with one line: the new hotspot password.
+static esp_err_t h_wifi_post(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char body[128], q[16];
+    if (read_body(req, body, sizeof(body)) < 1) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    char *nl = strchr(body, '\n');
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "hotspot=1")) {
+        if (nl) {
+            *nl = 0;
+        }
+        if (net_set_hotspot_password(body) != ESP_OK) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "the hotspot password must be 8 to 15 characters");
+        }
+        return httpd_resp_sendstr(req, "{\"ok\":true}");
+    }
+    if (!nl) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    *nl = 0;
+    esp_err_t err = net_set_wifi(body, nl + 1);
+    if (err == ESP_ERR_INVALID_STATE) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "already trying new details, wait a moment");
+    }
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "check the network name, and that the password is 8 characters or more");
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// ---- maintenance --------------------------------------------------------------------
+
+static void restart_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+}
+
+// POST /api/restart
+static esp_err_t h_restart(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    ESP_LOGW(TAG, "restart requested from the web page");
+    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// POST /api/format?confirm=ERASE: erase the card on the next boot.
+static esp_err_t h_format(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[48], v[16] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "confirm", v, sizeof(v)) != ESP_OK || strcmp(v, "ERASE") != 0) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "add ?confirm=ERASE to erase the whole card");
+    }
+    nvs_handle_t nvs;
+    if (nvs_open("web", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_u8(nvs, "format", 1);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    ESP_LOGW(TAG, "card format requested, restarting");
+    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+bool web_take_format_request(void)
+{
+    nvs_handle_t nvs;
+    uint8_t flag = 0;
+    if (nvs_open("web", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, "format", &flag);
+        if (flag) {
+            nvs_erase_key(nvs, "format");
+            nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    return flag;
+}
+
+bool web_authed(httpd_req_t *req) { return authed(req); }
+
+void web_start(void)
+{
+    auth_load();
+    s_download_slots = xSemaphoreCreateCounting(MAX_DOWNLOADS, MAX_DOWNLOADS);
+
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.stack_size = 8192;
+    cfg.max_uri_handlers = 32;
+    cfg.recv_wait_timeout = 15;                       // firmware uploads pause while flash is erased
+    cfg.max_open_sockets = 10;
+    cfg.lru_purge_enable = true;
+    cfg.uri_match_fn = httpd_uri_match_wildcard;
+    httpd_handle_t srv;
+    if (httpd_start(&srv, &cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "http server failed to start");
+        return;
+    }
+    const httpd_uri_t uris[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = h_index },
+        { .uri = "/api/session", .method = HTTP_GET, .handler = h_session },
+        { .uri = "/api/setup", .method = HTTP_POST, .handler = h_setup },
+        { .uri = "/api/login", .method = HTTP_POST, .handler = h_login },
+        { .uri = "/api/logout", .method = HTTP_POST, .handler = h_logout },
+        { .uri = "/api/status", .method = HTTP_GET, .handler = h_status },
+        { .uri = "/api/days", .method = HTTP_GET, .handler = h_days },
+        { .uri = "/api/list", .method = HTTP_GET, .handler = h_list },
+        { .uri = "/api/level", .method = HTTP_GET, .handler = h_level },
+        { .uri = "/api/clip", .method = HTTP_GET, .handler = h_rec_get },
+        { .uri = "/api/format", .method = HTTP_POST, .handler = h_format },
+        { .uri = "/api/restart", .method = HTTP_POST, .handler = h_restart },
+        { .uri = "/api/wifi", .method = HTTP_GET, .handler = h_wifi_get },
+        { .uri = "/api/wifi", .method = HTTP_POST, .handler = h_wifi_post },
+        { .uri = "/rec/*", .method = HTTP_GET, .handler = h_rec_get },
+        { .uri = "/rec/*", .method = HTTP_POST, .handler = h_rec_post },
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
+        httpd_register_uri_handler(srv, &uris[i]);
+    }
+    live_register(srv);
+    ota_register(srv);
+    stress_register(srv);
+    ESP_LOGI(TAG, "web interface ready (%s)", s_auth.has_password ? "password set" : "waiting for first-time setup");
+}

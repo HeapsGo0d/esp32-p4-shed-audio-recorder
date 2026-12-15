@@ -1,0 +1,14 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+backup/*.bin
+.vscode/
+wifi.local
+sdkconfig.wifi
+c6_firmware/build/
+c6_firmware/sdkconfig
+c6_firmware/managed_components/
+c6_firmware/dependencies.lock
+sdkconfig.testauth

@@ -1,0 +1,56 @@
+# ESP32-P4 shed audio recorder
+
+A standalone recorder for a shed: it records continuously to a microSD card and serves a password-protected web page on the local network for listening, downloading and settings. No cloud, no app.
+
+**Status (15 December 2026):** work in progress. Recording, the web page, live listening and firmware updates over Wi-Fi all work on the bench, using the board's small on-board microphone as a stand-in. The two external microphones, an overnight soak and the speech-enhancement experiments are still to come.
+
+## Hardware
+
+- **Board:** DFRobot FireBeetle 2 ESP32-P4 (DFR1237). ESP32-P4 rev 1.3, 16 MB flash, 32 MB PSRAM, with an on-board ESP32-C6 for Wi-Fi (2.4 GHz only).
+- **Storage:** microSD, formatted FAT32 (exFAT is not supported). A 128 GB card holds about a week of 48 kHz 16-bit stereo WAV.
+- **Microphones (planned):** two Adafruit ICS-43434 I2S breakouts on GPIO20 (BCLK), GPIO21 (WS) and GPIO22 (DIN).
+
+## What it does
+
+- **Records** 48 kHz stereo WAV in 15-minute files, named by local date and time, in one folder per day. Recording starts about two seconds after power-on and does not depend on Wi-Fi.
+- **Survives power loss:** an interrupted file is repaired on the next start, losing at most the last five seconds.
+- **Manages space:** deletes the oldest unprotected recordings when the card fills.
+- **Web page** at `http://sound.local`: status, sound level meter, play or download any recording (seeking works, including on iPhone), jump to a time of day, download a clip between two times, protect or delete files, and listen live.
+- **Controller settings:** change Wi-Fi network, restart, and update firmware from the browser. A new firmware is kept only if it starts recording; otherwise the previous one returns.
+- **Setup hotspot:** if the recorder can't reach Wi-Fi for a minute it opens "Sound Recorder Setup" (page at `http://192.168.4.1`) so the Wi-Fi details can be fixed from a phone.
+
+## Building
+
+Needs ESP-IDF v5.5 (developed on v5.5.6).
+
+1. Create `wifi.local` in the project folder with two lines. It is ignored by git and only used the first time a blank board starts; after that the details live on the board.
+   ```
+   SSID=your network
+   PASSWORD=your password
+   ```
+2. Build: `tools/build.sh`
+3. Flash over USB: `tools/flash.sh`. The scripts assume building in WSL and flashing through Windows `esptool.exe` on COM10; on other setups use `idf.py flash`.
+4. Open `http://sound.local` and choose a password on the first visit.
+
+Later updates can go over Wi-Fi: on the web page, Controller > Firmware update, and choose `build/shed_recorder.bin`.
+
+The on-board ESP32-C6 must run ESP-Hosted firmware matching the host (3.1.0). `c6_firmware/` builds it, and `tools/build.sh c6update` makes a host build that installs it over the internal link.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `main/recorder.c` | Capture, buffering, file writing, repair after power loss, retention |
+| `main/web.c`, `main/www/index.html` | Web server, login, file serving, the page itself |
+| `main/live.c` | Live listening over WebSocket |
+| `main/net.c` | Wi-Fi, setup hotspot, `sound.local` |
+| `main/ota.c` | Firmware update with automatic fall-back |
+| `main/sdcard.c`, `main/audio_src.c`, `main/clock.c` | Card, microphone input, time |
+| `main/stress.c` | Card write test and outage rehearsal (developer use) |
+| `c6_firmware/` | Firmware for the on-board Wi-Fi chip |
+
+## Know before you record
+
+The page is served over plain HTTP for now, so use it only on a network you trust.
+
+Recording other people's private conversations can be an offence even on your own property (in South Australia, the Surveillance Devices Act 2016). Check the law where you live, and aim the microphones accordingly.

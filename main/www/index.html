@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shed recorder</title>
+<style>
+:root {
+  --bg: #f4f5f2; --card: #ffffff; --ink: #1c211d; --muted: #667069; --line: #dfe3dc;
+  --accent: #2f6f4f; --accent-ink: #ffffff; --warn: #b3541e; --rec: #c2362b;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #141815; --card: #1d231f; --ink: #e8ece8; --muted: #9aa59d; --line: #2e3731;
+          --accent: #6fbf95; --accent-ink: #0f1511; --warn: #e39a66; --rec: #ef6a5e; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+       font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 720px; margin: 0 auto; padding: 16px 16px 140px; }
+h1 { font-size: 20px; margin: 4px 0 12px; display: flex; align-items: center; gap: 10px; }
+h2 { font-size: 15px; margin: 22px 0 8px; color: var(--muted); font-weight: 600; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.on { background: var(--rec); box-shadow: 0 0 0 4px color-mix(in srgb, var(--rec) 25%, transparent); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px 16px; }
+.stats div { min-width: 0; }
+.stats b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; }
+.stats span { color: var(--muted); font-size: 13px; }
+.warn { color: var(--warn); }
+.days { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+button, .btn { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line);
+               border-radius: 9px; padding: 8px 12px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+button.sel, button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button:disabled { opacity: .5; }
+.row { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); }
+.row:first-child { border-top: 0; }
+.row .when { flex: 1; min-width: 0; }
+.row .when b { font-variant-numeric: tabular-nums; }
+.row .when small { display: block; color: var(--muted); }
+.row.playing .when b { color: var(--accent); }
+.icon { padding: 8px 10px; min-width: 40px; text-align: center; }
+.tag { font-size: 12px; color: var(--rec); border: 1px solid currentColor; border-radius: 6px; padding: 1px 6px; margin-left: 6px; }
+#player { position: fixed; left: 0; right: 0; bottom: 0; background: var(--card); border-top: 1px solid var(--line);
+          padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); display: none; }
+#player div { max-width: 720px; margin: 0 auto; }
+#player small { color: var(--muted); display: block; margin-bottom: 6px; }
+audio { width: 100%; }
+form { display: grid; gap: 10px; max-width: 340px; margin: 12vh auto 0; }
+input { font: inherit; padding: 10px; border-radius: 9px; border: 1px solid var(--line);
+        background: var(--card); color: var(--ink); }
+.err { color: var(--warn); min-height: 1.4em; }
+.meter { height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; position: relative; margin-top: 6px; }
+.meter i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); border-radius: 5px; transition: width .2s linear; }
+.meter u { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--ink); transition: left .2s linear; }
+.level { margin-top: 12px; }
+.level small { color: var(--muted); display: flex; justify-content: space-between; }
+.tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.tools label { color: var(--muted); font-size: 14px; }
+.tools input { padding: 7px 8px; }
+#toolmsg { color: var(--warn); font-size: 14px; flex-basis: 100%; min-height: 1.2em; }
+details.card { margin-top: 22px; }
+details.card summary { cursor: pointer; font-weight: 600; }
+.set { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.set h3 { margin: 0 0 6px; font-size: 15px; }
+.set p { margin: 4px 0 8px; color: var(--muted); font-size: 14px; }
+.set .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.set input[type=text], .set input[type=password], .set select { padding: 7px 8px; min-width: 0; flex: 1 1 160px; }
+.set .msg { font-size: 14px; min-height: 1.2em; margin-top: 6px; }
+.banner { background: var(--warn); color: #fff; padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 14px; }
+.foot { margin-top: 22px; display: flex; gap: 8px; justify-content: flex-end; }
+</style>
+</head>
+<body>
+<main>
+  <section id="auth" hidden>
+    <form id="authform">
+      <h1 id="authtitle">Shed recorder</h1>
+      <p id="authhelp"></p>
+      <input id="pw" type="password" autocomplete="current-password" placeholder="Password" required minlength="8">
+      <input id="pw2" type="password" autocomplete="new-password" placeholder="Repeat password" hidden>
+      <button class="primary" id="authbtn">Sign in</button>
+      <div class="err" id="autherr"></div>
+    </form>
+  </section>
+
+  <section id="app" hidden>
+    <h1><span class="dot" id="dot"></span><span id="headline">Shed recorder</span></h1>
+    <div class="card stats" id="stats"></div>
+
+    <div class="banner" id="hotbanner" hidden>The recorder is not on your Wi-Fi. Its setup hotspot is open; fix the details under Controller below.</div>
+    <div class="card level">
+      <small><span>Sound level</span><span id="leveltext"></span></small>
+      <div class="meter" role="img" aria-label="Sound level"><i id="levelbar"></i><u id="levelpeak"></u></div>
+    </div>
+    <div style="margin-top:12px"><button id="livebtn">Listen live</button> <span id="livemsg" style="color:var(--muted)"></span></div>
+
+    <h2>Recordings</h2>
+    <div class="days" id="days"></div>
+    <div class="tools" id="tools">
+      <label for="tfrom">From</label><input id="tfrom" type="time" step="1">
+      <button id="jump">Play from here</button>
+      <label for="tto">to</label><input id="tto" type="time" step="1">
+      <button id="clip">Download clip</button>
+      <span id="toolmsg"></span>
+    </div>
+    <div class="card" id="files" style="margin-top:10px"></div>
+
+    <details class="card" id="controller">
+      <summary>Controller</summary>
+      <p id="ctlinfo" style="color:var(--muted);font-size:14px;margin:10px 0 0"></p>
+
+      <div class="set">
+        <h3>Wi-Fi network</h3>
+        <p>New details are tried for 30 seconds. If the recorder can't get online with them, it goes back to the current network by itself.</p>
+        <div class="row">
+          <select id="wnets" aria-label="Network"><option value="">Looking for networks…</option></select>
+          <button id="wscan">Look again</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="wssid" type="text" placeholder="Network name" autocomplete="off" autocapitalize="none" maxlength="32">
+          <input id="wpass" type="password" placeholder="Password" autocomplete="off" maxlength="64">
+          <button id="wsave">Join</button>
+        </div>
+        <div class="msg" id="wmsg"></div>
+      </div>
+
+      <div class="set">
+        <h3>Setup hotspot</h3>
+        <p>If the recorder can't reach your Wi-Fi for a minute it opens its own hotspot,
+          "<span id="hname"></span>". Join it with the password below and open http://192.168.4.1 to fix the Wi-Fi details. Recording carries on regardless.</p>
+        <div class="row">
+          <input id="hpass" type="text" autocomplete="off" autocapitalize="none" maxlength="15" aria-label="Hotspot password">
+          <button id="hsave">Change password</button>
+        </div>
+        <div class="msg" id="hmsg"></div>
+      </div>
+
+      <div class="set">
+        <h3>Firmware update</h3>
+        <p>Running firmware built <span id="build"></span>. Choose a <code>shed_recorder.bin</code> file. Recording stops for a few seconds while the recorder restarts; if the new firmware doesn't start recording, the old one comes back by itself.</p>
+        <div class="row">
+          <input id="fwfile" type="file" accept=".bin">
+          <button id="fwsend">Update</button>
+        </div>
+        <div class="meter" id="fwmeter" hidden><i id="fwbar"></i></div>
+        <div class="msg" id="fwmsg"></div>
+      </div>
+
+      <div class="set">
+        <h3>Restart</h3>
+        <p>Recording stops for a few seconds. The file in progress is kept and tidied up on start-up.</p>
+        <button id="restart">Restart the recorder</button>
+        <div class="msg" id="rmsg"></div>
+      </div>
+    </details>
+    <div class="foot"><button id="logout">Sign out everywhere</button></div>
+  </section>
+</main>
+
+<div id="player"><div>
+  <small id="nowplaying"></small>
+  <audio id="audio" controls preload="none"></audio>
+</div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let day = null, playing = null, setup = false, dayFiles = [];
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (r.status === 401) { showAuth(); throw new Error('signed out'); }
+  if (!r.ok) throw new Error(await r.text());
+  return r.headers.get('content-type')?.includes('json') ? r.json() : r.text();
+}
+
+function showAuth() {
+  $('app').hidden = true; $('auth').hidden = false;
+  $('pw2').hidden = !setup;
+  $('authbtn').textContent = setup ? 'Set password' : 'Sign in';
+  $('authhelp').textContent = setup
+    ? 'First visit: choose a password for this recorder (8 characters or more).' : '';
+}
+
+$('authform').onsubmit = async e => {
+  e.preventDefault();
+  $('autherr').textContent = '';
+  if (setup && $('pw').value !== $('pw2').value) { $('autherr').textContent = 'Passwords do not match.'; return; }
+  const r = await fetch(setup ? '/api/setup' : '/api/login', { method: 'POST', body: $('pw').value });
+  if (!r.ok) { $('autherr').textContent = setup ? await r.text() : 'Wrong password.'; return; }
+  $('pw').value = $('pw2').value = '';
+  start();
+};
+
+// ---- Controller: Wi-Fi, hotspot, firmware, restart ----
+const say = (id, text, bad) => { $(id).textContent = text; $(id).style.color = bad ? 'var(--warn)' : 'var(--muted)'; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function loadWifi(scan) {
+  const w = await api('/api/wifi' + (scan ? '?scan=1' : ''));
+  $('hname').textContent = w.hotspot_name;
+  if (document.activeElement !== $('hpass')) $('hpass').value = w.hotspot_password;
+  if (!$('wssid').value) $('wssid').value = w.ssid;
+  if (scan) {
+    const sel = $('wnets');
+    sel.innerHTML = '';
+    sel.add(new Option(w.networks.length ? 'Choose a network…' : 'No networks found', ''));
+    for (const n of w.networks) sel.add(new Option(`${n.ssid}  (${signalWord(n.rssi)})`, n.ssid));
+  }
+}
+$('controller').addEventListener('toggle', () => { if ($('controller').open) loadWifi(true).catch(() => {}); });
+$('wscan').onclick = () => { $('wnets').innerHTML = '<option>Looking for networks…</option>'; loadWifi(true).catch(() => {}); };
+$('wnets').onchange = () => { if ($('wnets').value) { $('wssid').value = $('wnets').value; $('wpass').focus(); } };
+
+$('wsave').onclick = async () => {
+  const ssid = $('wssid').value, pass = $('wpass').value;
+  if (!ssid) { say('wmsg', 'Enter the network name.', true); return; }
+  if (!confirm(`Switch the recorder to "${ssid}"? This page will lose contact while it tries.`)) return;
+  try {
+    await api('/api/wifi', { method: 'POST', body: ssid + '\n' + pass });
+  } catch (e) { say('wmsg', e.message, true); return; }
+  say('wmsg', 'Trying the new details. This takes up to 40 seconds…');
+  // The recorder may now be at a different address, so this page may never hear the result.
+  for (let i = 0; i < 25; i++) {
+    await sleep(2000);
+    try {
+      const s = await api('/api/status');
+      if (s.wifi_trial === 2) { say('wmsg', `Joined "${ssid}". The new details are saved.`); $('wpass').value = ''; return; }
+      if (s.wifi_trial === 3) { say('wmsg', `Could not join "${ssid}". The recorder is back on the previous network.`, true); return; }
+    } catch (e) { /* out of contact while it switches */ }
+  }
+  say('wmsg', 'No word from the recorder. If it joined the new network, open http://sound.local from a device on that network.', true);
+};
+
+$('hsave').onclick = async () => {
+  try {
+    await api('/api/wifi?hotspot=1', { method: 'POST', body: $('hpass').value });
+    say('hmsg', 'Hotspot password changed.');
+  } catch (e) { say('hmsg', e.message, true); }
+};
+
+// Wait for the recorder to come back after a restart; resolves with its status.
+async function waitForReturn() {
+  await sleep(4000);
+  for (let i = 0; i < 30; i++) {
+    try { return await api('/api/status'); } catch (e) { await sleep(2000); }
+  }
+  return null;
+}
+
+$('restart').onclick = async () => {
+  if (!confirm('Restart the recorder now?')) return;
+  await api('/api/restart', { method: 'POST' });
+  say('rmsg', 'Restarting…');
+  const s = await waitForReturn();
+  say('rmsg', s ? 'The recorder is back and ' + (s.recording ? 'recording.' : 'NOT recording.') : 'The recorder has not come back yet.', !s || !s.recording);
+};
+
+$('fwsend').onclick = () => {
+  const f = $('fwfile').files[0];
+  if (!f) { say('fwmsg', 'Choose the firmware file first.', true); return; }
+  if (!confirm(`Install ${f.name} (${(f.size / 1048576).toFixed(1)} MB)?`)) return;
+  const before = lastStatus && lastStatus.build;
+  const x = new XMLHttpRequest();
+  $('fwmeter').hidden = false; $('fwsend').disabled = true;
+  x.upload.onprogress = e => { $('fwbar').style.width = (e.loaded / e.total * 100) + '%'; say('fwmsg', `Sending… ${Math.round(e.loaded / e.total * 100)}%`); };
+  x.onerror = () => { say('fwmsg', 'The upload was interrupted. Nothing was changed.', true); $('fwsend').disabled = false; };
+  x.onload = async () => {
+    if (x.status !== 200) { say('fwmsg', 'Refused: ' + x.responseText + '. Nothing was changed.', true); $('fwsend').disabled = false; return; }
+    say('fwmsg', 'Installed. Restarting and checking it records (about 30 seconds)…');
+    await sleep(26000);                       // past the 20-second trial, so a fall-back has happened by now
+    const s = await waitForReturn();
+    $('fwsend').disabled = false; $('fwmeter').hidden = true;
+    if (!s) say('fwmsg', 'The recorder has not come back yet. Give it a minute and reload.', true);
+    else if (s.build === before) say('fwmsg', 'The new firmware did not start properly, so the recorder went back to the previous one.', true);
+    else say('fwmsg', `Updated. Now running firmware built ${s.build}.`);
+    refreshStatus().catch(() => {});
+  };
+  x.open('POST', '/api/update');
+  x.send(f);
+};
+
+$('logout').onclick = async () => { await api('/api/logout', { method: 'POST' }); location.reload(); };
+
+const clock = name => `${name.slice(9, 11)}:${name.slice(11, 13)}:${name.slice(13, 15)}`;
+const startOf = name => +name.slice(9, 11) * 3600 + +name.slice(11, 13) * 60 + +name.slice(13, 15);
+const secsOf = v => { const p = v.split(':').map(Number); return v ? p[0] * 3600 + p[1] * 60 + (p[2] || 0) : NaN; };
+const dur = s => s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`;
+
+const signalWord = r => !r ? 'not known' : r >= -60 ? 'strong' : r >= -70 ? 'good' : r >= -80 ? 'fair' : 'weak';
+
+let lastStatus = null;
+
+async function refreshStatus() {
+  const s = await api('/api/status');
+  $('dot').className = 'dot' + (s.recording ? ' on' : '');
+  $('headline').textContent = s.recording ? 'Recording' : 'Not recording';
+  const perDayMb = 86400 * 0.18310546875;   // 48 kHz 16-bit stereo
+  const lost = s.overrun_frames / 48000;
+  const cell = (v, label, bad) => `<div><b class="${bad ? 'warn' : ''}">${v}</b><span>${label}</span></div>`;
+  $('stats').innerHTML =
+    cell(s.time ? s.time.slice(11, 19) : 'unknown', s.time ? s.time.slice(0, 10) : 'clock not set yet', !s.time) +
+    cell((s.card_free_mb / 1024).toFixed(1) + ' GB', `free of ${(s.card_total_mb / 1024).toFixed(0)} GB`) +
+    cell((s.card_total_mb / perDayMb).toFixed(1) + ' days', 'history the card holds') +
+    cell(lost ? lost.toFixed(1) + ' s' : 'none', 'audio lost since start', lost > 0) +
+    cell(s.write_errors || 'none', 'card write errors', s.write_errors > 0) +
+    cell(s.wifi_rssi ? s.wifi_rssi + ' dBm' : 'unknown', 'Wi-Fi signal: ' + signalWord(s.wifi_rssi), s.wifi_rssi < -80) +
+    cell(dur(s.uptime_s), 'running');
+  lastStatus = s;
+  $('hotbanner').hidden = !s.hotspot;
+  $('ctlinfo').textContent = (s.ip ? `Address ${s.ip} (also http://sound.local)` : 'Not connected to Wi-Fi') +
+    `. Firmware built ${s.build}.`;
+  $('build').textContent = s.build;
+  return s;
+}
+
+async function refreshDays() {
+  const days = (await api('/api/days')).sort((a, b) => b.day.localeCompare(a.day));
+  if (!day || !days.some(d => d.day === day)) day = days[0]?.day || null;
+  $('days').innerHTML = '';
+  for (const d of days) {
+    const b = document.createElement('button');
+    b.textContent = d.day === 'unsynced' ? 'Undated' : d.day;
+    b.className = d.day === day ? 'sel' : '';
+    b.onclick = () => { day = d.day; refreshDays(); };
+    $('days').append(b);
+  }
+  await refreshFiles();
+}
+
+async function refreshFiles() {
+  const box = $('files');
+  if (!day) { box.textContent = 'No recordings yet.'; return; }
+  const files = (await api('/api/list?day=' + day)).sort((a, b) => b.name.localeCompare(a.name));
+  const dated = day !== 'unsynced';
+  $('tools').style.display = dated ? '' : 'none';
+  dayFiles = dated ? files.map(f => ({ ...f, start: startOf(f.name) })) : [];
+  box.innerHTML = '';
+  for (const f of files) {
+    const url = `/rec/${day}/${f.name}`;
+    const row = document.createElement('div');
+    row.className = 'row' + (playing === url ? ' playing' : '');
+    const label = day === 'unsynced' ? f.name.replace('.wav', '') : clock(f.name);
+    row.innerHTML = `<div class="when"><b>${label}</b>${f.recording ? '<span class="tag">recording</span>' : ''}
+        <small>${dur(f.seconds)} · ${f.mb.toFixed(0)} MB</small></div>`;
+    const mk = (text, title, fn) => { const b = document.createElement('button'); b.className = 'icon';
+      b.textContent = text; b.title = title; b.setAttribute('aria-label', title); b.onclick = fn; row.append(b); return b; };
+    mk('▶', 'Play', () => play(url, `${day} ${label}`));
+    const dl = document.createElement('a'); dl.className = 'btn icon'; dl.textContent = '⤓';
+    dl.title = 'Download'; dl.setAttribute('aria-label', 'Download'); dl.href = url + '?dl=1'; row.append(dl);
+    mk(f.protected ? '🔒' : '🔓', f.protected ? 'Protected: tap to allow deletion' : 'Protect from deletion', async () => {
+      await api(`${url}?protect=${f.protected ? 0 : 1}`, { method: 'POST' }); refreshFiles(); });
+    const del = mk('✕', 'Delete', async () => {
+      if (!confirm(`Delete the recording from ${label}?`)) return;
+      await api(`${url}?delete=1`, { method: 'POST' }); refreshDays(); });
+    del.disabled = f.recording || f.protected;
+    box.append(row);
+  }
+  if (!files.length) box.textContent = 'No recordings on this day.';
+}
+
+function play(url, label, offset) {
+  playing = url;
+  if (liveWs) stopLive();
+  $('player').style.display = 'block';
+  $('nowplaying').textContent = label;
+  const a = $('audio');
+  a.src = url;
+  if (offset) a.addEventListener('loadedmetadata', () => { a.currentTime = offset; }, { once: true });
+  a.play();
+  refreshFiles();
+}
+
+// Jump to a time of day: find the recording that covers it and start there.
+$('jump').onclick = () => {
+  const t = secsOf($('tfrom').value);
+  $('toolmsg').textContent = '';
+  if (isNaN(t)) { $('toolmsg').textContent = 'Enter a time in the From box.'; return; }
+  const f = dayFiles.find(f => f.start <= t && t < f.start + f.seconds);
+  if (!f) { $('toolmsg').textContent = 'Nothing was recorded at that time on this day.'; return; }
+  play(`/rec/${day}/${f.name}`, `${day} ${$('tfrom').value}`, t - f.start);
+};
+
+// Download just the stretch between two times as one file.
+$('clip').onclick = () => {
+  const a = secsOf($('tfrom').value), b = secsOf($('tto').value);
+  $('toolmsg').textContent = '';
+  if (isNaN(a) || isNaN(b)) { $('toolmsg').textContent = 'Enter both times.'; return; }
+  if (b <= a) { $('toolmsg').textContent = 'The second time must be later than the first.'; return; }
+  if (b - a > 3600) { $('toolmsg').textContent = 'A clip can be one hour at most.'; return; }
+  if (!dayFiles.some(f => f.start < b && f.start + f.seconds > a)) {
+    $('toolmsg').textContent = 'Nothing was recorded between those times on this day.'; return; }
+  location.href = `/api/clip?day=${day}&start=${a}&len=${b - a}`;
+};
+
+// Sound level meter: the bar is the average level, the tick is the recent peak (-60 dB to 0 dB).
+async function refreshLevel() {
+  if ($('app').hidden || document.hidden) return;
+  const l = await api('/api/level');
+  const pct = db => Math.max(0, Math.min(100, (db + 60) / 60 * 100));
+  $('levelbar').style.width = pct(l.rms_db) + '%';
+  $('levelpeak').style.left = `calc(${pct(l.peak_db)}% - 2px)`;
+  $('leveltext').textContent = `${l.rms_db.toFixed(0)} dB average, ${l.peak_db.toFixed(0)} dB peak`;
+}
+setInterval(() => refreshLevel().catch(() => {}), 500);
+
+// Live listening: 48 kHz mono PCM over a WebSocket, queued into WebAudio a little
+// ahead of the clock so small network hiccups do not click.
+let liveWs = null, liveCtx = null, liveAt = 0;
+function stopLive(msg) {
+  if (liveWs) { liveWs.onclose = null; liveWs.close(); liveWs = null; }
+  if (liveCtx) { liveCtx.close(); liveCtx = null; }
+  $('livebtn').textContent = 'Listen live'; $('livebtn').className = '';
+  $('livemsg').textContent = msg || '';
+}
+$('livebtn').onclick = () => {
+  if (liveWs) { stopLive(); return; }
+  $('audio').pause();
+  liveCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+  liveCtx.resume();
+  liveAt = 0;
+  liveWs = new WebSocket(`ws://${location.host}/live`);
+  liveWs.binaryType = 'arraybuffer';
+  $('livebtn').textContent = 'Stop listening'; $('livebtn').className = 'sel';
+  $('livemsg').textContent = 'connecting…';
+  liveWs.onmessage = e => {
+    const pcm = new Int16Array(e.data), buf = liveCtx.createBuffer(1, pcm.length, 48000);
+    const out = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+    const src = liveCtx.createBufferSource();
+    src.buffer = buf; src.connect(liveCtx.destination);
+    const now = liveCtx.currentTime;
+    if (liveAt < now + 0.05) liveAt = now + 0.3;      // (re)build a 0.3 s cushion
+    src.start(liveAt);
+    liveAt += buf.duration;
+    $('livemsg').textContent = 'live, about ' + (liveAt - now + 0.1).toFixed(1) + ' s behind';
+  };
+  liveWs.onclose = () => stopLive('live audio stopped (two listeners at most)');
+};
+
+async function start() {
+  const s = await (await fetch('/api/session')).json();
+  setup = s.setup;
+  if (!s.authed) { showAuth(); return; }
+  $('auth').hidden = true; $('app').hidden = false;
+  await refreshStatus();
+  await refreshDays();
+}
+
+setInterval(() => { if (!$('app').hidden) refreshStatus().catch(() => {}); }, 5000);
+setInterval(() => { if (!$('app').hidden) refreshDays().catch(() => {}); }, 60000);
+start();
+</script>
+</body>
+</html>

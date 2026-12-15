@@ -1,0 +1,34 @@
+menu "Shed recorder"
+    config SHED_C6_UPDATE
+        bool "Embed C6 firmware and update the Wi-Fi co-processor at boot if its version differs"
+        default n
+        help
+            Embeds c6_firmware/build/eh_cp_transport_sdcard.bin and sends it to the
+            on-board ESP32-C6 over the ESP-Hosted link when the C6 reports a
+            different version. Build c6_firmware first.
+
+    config SHED_WIFI_SSID
+        string "Wi-Fi network name"
+        default ""
+        help
+            Set from wifi.local by tools/build.sh; do not commit.
+
+    config SHED_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config SHED_FILE_SECONDS
+        int "Length of each recording file in seconds"
+        default 900
+        range 10 3600
+
+    config SHED_TEST_MAX_FILES
+        int "TEST ONLY: keep at most this many recordings (0 = limited by card space)"
+        default 0
+
+    config SHED_TEST_SESSION
+        string "TEST ONLY: fixed 32-character session id accepted without a password"
+        default ""
+        help
+            Leave empty in real builds. Set by tools/build.sh testauth.
+endmenu
