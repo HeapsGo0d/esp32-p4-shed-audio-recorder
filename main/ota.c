@@ -111,7 +111,7 @@ static void confirm_task(void *arg)
     recorder_get_status(&r);
     // Healthy means: still running after 20 s, and recording if there is a card to
     // record to. Wi-Fi is not required, so a router outage cannot undo an update.
-    if (card_mounted && (!r.running || r.write_errors || r.files_started == 0)) {
+    if (card_mounted && (!r.running || r.write_errors || (r.files_started == 0 && !r.paused))) {
         ESP_LOGE(TAG, "RESULT new firmware is not recording: going back to the previous one");
         esp_ota_mark_app_invalid_rollback_and_reboot();
     }

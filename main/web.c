@@ -215,6 +215,8 @@ static esp_err_t h_index(httpd_req_t *req)
 
 // ---- status -------------------------------------------------------------------
 
+static const char *restart_reason(void);
+
 static esp_err_t h_status(httpd_req_t *req)
 {
     REQUIRE_AUTH(req);
@@ -228,28 +230,48 @@ static esp_err_t h_status(httpd_req_t *req)
         strftime(now, sizeof(now), "%Y-%m-%d %H:%M:%S %z", &tm);
     }
     const char *cur = r.current_file[0] ? r.current_file + strlen(REC_ROOT) + 1 : "";
-    char *out = malloc(1280);
-    snprintf(out, 1280,
-        "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,"
+    char *out = malloc(1400);
+    snprintf(out, 1400,
+        "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,\"paused\":%s,\"pause_reason\":%d,\"pause_end\":%lld,\"mic_fault\":%d,"
         "\"current_file\":\"%s\",\"current_file_s\":%.1f,\"captured_s\":%u,"
         "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
-        "\"overrun_frames\":%u,\"write_errors\":%u,\"max_write_ms\":%u,"
+        "\"overrun_frames\":%u,\"write_errors\":%u,\"storage_fault\":%s,\"max_write_ms\":%u,"
         "\"buffer_used_kb\":%u,\"buffer_high_water_kb\":%u,\"buffer_size_kb\":%u,"
         "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
         "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
-        "\"build\":\"%s\",\"free_heap_kb\":%u}",
-        esp_timer_get_time() / 1000000, now, r.running ? "true" : "false",
+        "\"build\":\"%s\",\"restart_reason\":\"%s\",\"free_heap_kb\":%u}",
+        esp_timer_get_time() / 1000000, now, r.running && !r.paused ? "true" : "false",
+        r.paused ? "true" : "false", r.pause_reason, (long long)r.pause_end, r.mic_fault,
         cur, r.current_bytes / (double)REC_BYTES_PER_SECOND, (unsigned)r.seconds_captured,
         r.total_bytes / 1048576.0, (unsigned)r.files_started, (unsigned)r.files_completed, (unsigned)r.files_deleted,
-        (unsigned)r.overrun_frames, (unsigned)r.write_errors, (unsigned)r.max_write_ms,
+        (unsigned)(r.overrun_frames + r.unsaved_frames), (unsigned)r.write_errors, r.storage_fault ? "true" : "false",
+        (unsigned)r.max_write_ms,
         (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
         (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
-        ota_build(), (unsigned)(esp_get_free_heap_size() / 1024));
+        ota_build(), restart_reason(), (unsigned)(esp_get_free_heap_size() / 1024));
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_sendstr(req, out);
     free(out);
     return err;
+}
+
+// Why the recorder last started, in plain words.
+static const char *restart_reason(void)
+{
+    switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power was connected";
+    case ESP_RST_SW:       return "restart requested";
+    case ESP_RST_PANIC:    return "software crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog (the software hung)";
+    case ESP_RST_BROWNOUT: return "power dipped too low";
+    case ESP_RST_USB:
+    case ESP_RST_JTAG:     return "reset over USB";
+    case ESP_RST_EXT:      return "reset button";
+    default:               return "unknown";
+    }
 }
 
 static float to_db(int v) { return v > 0 ? 20.0f * log10f(v / 32768.0f) : -96.0f; }
@@ -294,6 +316,8 @@ static bool safe_name(const char *s)
 static esp_err_t h_days(httpd_req_t *req)
 {
     REQUIRE_AUTH(req);
+    recorder_status_t r;
+    recorder_get_status(&r);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr_chunk(req, "[");
     DIR *root = opendir(REC_ROOT);
@@ -303,13 +327,33 @@ static esp_err_t h_days(httpd_req_t *req)
         if (d->d_type != DT_DIR) {
             continue;
         }
-        char path[300], item[96];
-        int files = 0;
+        char path[300], item[200], first_name[40] = "";
+        int files = 0, kept = 0;
+        uint64_t bytes = 0, kept_bytes = 0;
         snprintf(path, sizeof(path), REC_ROOT "/%s", d->d_name);
         DIR *sub = opendir(path);
         struct dirent *f;
         while (sub && (f = readdir(sub)) != NULL) {
-            files += is_wav(f->d_name);
+            if (!is_wav(f->d_name)) {
+                continue;
+            }
+            char file[600], keep[610];
+            struct stat st = { 0 }, ks;
+            snprintf(file, sizeof(file), "%s/%s", path, f->d_name);
+            snprintf(keep, sizeof(keep), "%s.keep", file);
+            stat(file, &st);
+            // The file being recorded is preallocated at full size; count only what it holds so far.
+            uint64_t data = strcmp(file, r.current_file) == 0 ? r.current_bytes
+                            : (st.st_size > REC_WAV_HEADER ? st.st_size - REC_WAV_HEADER : 0);
+            files++;
+            bytes += data;
+            if (stat(keep, &ks) == 0) {
+                kept++;
+                kept_bytes += data;
+            }
+            if (!first_name[0] || strcmp(f->d_name, first_name) < 0) {
+                strlcpy(first_name, f->d_name, sizeof(first_name));
+            }
         }
         if (sub) {
             closedir(sub);
@@ -317,7 +361,10 @@ static esp_err_t h_days(httpd_req_t *req)
         if (files == 0 || !safe_name(d->d_name)) {
             continue;
         }
-        snprintf(item, sizeof(item), "%s{\"day\":\"%.20s\",\"files\":%d}", first ? "" : ",", d->d_name, files);
+        snprintf(item, sizeof(item),
+                 "%s{\"day\":\"%.20s\",\"files\":%d,\"seconds\":%.0f,\"mb\":%.0f,\"protected\":%d,\"protected_mb\":%.0f,\"first\":\"%.36s\"}",
+                 first ? "" : ",", d->d_name, files, bytes / (double)REC_BYTES_PER_SECOND, bytes / 1048576.0, kept,
+                 kept_bytes / 1048576.0, first_name);
         httpd_resp_sendstr_chunk(req, item);
         first = false;
     }
@@ -427,8 +474,155 @@ static esp_err_t h_rec_post(httpd_req_t *req)
             return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "unprotect it first");
         }
         unlink(path);
+        *strrchr(path, '/') = 0;
+        recorder_tidy_day(path);
     } else {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// POST /api/bulk?day=2026-12-15&action=delete|protect|unprotect, body: file names, one per line.
+// Protected recordings and the one being recorded are never deleted here; they are counted as skipped.
+static esp_err_t h_bulk(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[64], day[24] = "", action[12] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "day", day, sizeof(day)) != ESP_OK || !safe_name(day) ||
+        httpd_query_key_value(q, "action", action, sizeof(action)) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    int act = strcmp(action, "delete") == 0 ? 'd' : strcmp(action, "protect") == 0 ? 'p'
+              : strcmp(action, "unprotect") == 0 ? 'u' : 0;
+    if (!act || req->content_len < 1 || req->content_len > 8000) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    char *body = malloc(req->content_len + 1);
+    if (!body) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    size_t have = 0;
+    while (have < req->content_len) {
+        int n = httpd_req_recv(req, body + have, req->content_len - have);
+        if (n <= 0) {
+            free(body);
+            return ESP_FAIL;
+        }
+        have += n;
+    }
+    body[have] = 0;
+    recorder_status_t r;
+    recorder_get_status(&r);
+    int done = 0, skipped = 0;
+    char *save = NULL;
+    for (char *name = strtok_r(body, "\r\n", &save); name; name = strtok_r(NULL, "\r\n", &save)) {
+        char path[160], keep[170];
+        struct stat st;
+        if (!safe_name(name) || !is_wav(name) || strlen(name) > 60) {
+            skipped++;
+            continue;
+        }
+        snprintf(path, sizeof(path), REC_ROOT "/%s/%s", day, name);
+        snprintf(keep, sizeof(keep), "%s.keep", path);
+        if (stat(path, &st) != 0) {
+            skipped++;
+        } else if (act == 'p') {
+            int fd = open(keep, O_WRONLY | O_CREAT, 0664);
+            if (fd >= 0) {
+                close(fd);
+            }
+            done += fd >= 0;
+            skipped += fd < 0;
+        } else if (act == 'u') {
+            unlink(keep);
+            done++;
+        } else if (strcmp(path, r.current_file) == 0 || stat(keep, &st) == 0 || unlink(path) != 0) {
+            skipped++;
+        } else {
+            done++;
+        }
+    }
+    free(body);
+    if (act == 'd') {
+        char dir[64];
+        snprintf(dir, sizeof(dir), REC_ROOT "/%s", day);
+        recorder_tidy_day(dir);
+    }
+    char out[64];
+    snprintf(out, sizeof(out), "{\"done\":%d,\"skipped\":%d}", done, skipped);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+// GET /api/levels?day=2026-12-15 -> 8640 pairs of bytes, one pair per 10 seconds of the day:
+// loudest moment, then average. 0 = nothing recorded; otherwise -(value - 1) / 2 dB.
+static esp_err_t h_levels(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[64], day[24] = "", path[96];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "day", day, sizeof(day)) != ESP_OK || !safe_name(day)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad day");
+    }
+    snprintf(path, sizeof(path), REC_ROOT "/%s/" REC_LEVELS_FILE, day);
+    const int out_len = 8640 * 2, chunk = 20 * 360;             // read an hour at a time
+    uint8_t *out = calloc(1, out_len), *in = malloc(chunk);
+    int fd = open(path, O_RDONLY);
+    if (!out || !in) {
+        free(out);
+        free(in);
+        if (fd >= 0) {
+            close(fd);
+        }
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    for (int hour = 0; fd >= 0 && hour < 24; hour++) {
+        if (read(fd, in, chunk) != chunk) {
+            break;
+        }
+        for (int slot = 0; slot < 360; slot++) {
+            // Smaller codes are louder, so the loudest second in the slot is the smallest non-zero peak.
+            int peak = 0, sum = 0, n = 0;
+            for (int s = 0; s < 10; s++) {
+                int p = in[(slot * 10 + s) * 2], a = in[(slot * 10 + s) * 2 + 1];
+                if (p) {
+                    peak = !peak || p < peak ? p : peak;
+                    sum += a;
+                    n++;
+                }
+            }
+            out[(hour * 360 + slot) * 2] = peak;
+            out[(hour * 360 + slot) * 2 + 1] = n ? sum / n : 0;
+        }
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, (const char *)out, out_len);
+    free(out);
+    free(in);
+    return err;
+}
+
+// POST /api/pause?minutes=60 (timed), ?minutes=-1 (until resumed), ?minutes=0 (resume now)
+static esp_err_t h_pause(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[32], v[8];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "minutes", v, sizeof(v)) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    int minutes = atoi(v);
+    if (minutes > 7 * 24 * 60) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a timed pause can be a week at most");
+    }
+    if (recorder_pause(minutes) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                   "the recorder does not know the time yet, so only \"until I resume\" is possible");
     }
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -833,6 +1027,195 @@ static esp_err_t h_wifi_post(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+// ---- marked moments --------------------------------------------------------------------
+// One line per mark in rec/marks.txt: "<seconds since 1970>\t<note>".
+
+#define MARKS_PATH REC_ROOT "/marks.txt"
+
+static void protect_file(const char *wav_path)
+{
+    char keep[200];
+    snprintf(keep, sizeof(keep), "%s.keep", wav_path);
+    int fd = open(keep, O_WRONLY | O_CREAT, 0664);
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+// POST /api/mark with an optional note as the body: remember this moment and protect its recording.
+// POST /api/mark?delete=<seconds since 1970>: forget a mark (the recording stays protected).
+static esp_err_t h_mark(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[40], v[16], note[100] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
+        long long target = atoll(v);
+        FILE *in = fopen(MARKS_PATH, "r"), *out = fopen(MARKS_PATH ".new", "w");
+        char line[160];
+        while (in && out && fgets(line, sizeof(line), in)) {
+            if (atoll(line) != target) {
+                fputs(line, out);
+            }
+        }
+        if (in) {
+            fclose(in);
+        }
+        if (out) {
+            fclose(out);
+            unlink(MARKS_PATH);
+            rename(MARKS_PATH ".new", MARKS_PATH);
+        }
+        return httpd_resp_sendstr(req, "{\"ok\":true}");
+    }
+    recorder_status_t r;
+    recorder_get_status(&r);
+    if (!clock_is_synced() || !r.current_file[0]) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                   r.current_file[0] ? "the recorder does not know the time yet" : "nothing is being recorded right now");
+    }
+    if (req->content_len > 0) {
+        int n = httpd_req_recv(req, note, req->content_len < sizeof(note) - 1 ? req->content_len : sizeof(note) - 1);
+        note[n > 0 ? n : 0] = 0;
+        for (char *c = note; *c; c++) {
+            if ((unsigned char)*c < 0x20) {
+                *c = ' ';                               // keep each mark on one line
+            }
+        }
+    }
+    FILE *f = fopen(MARKS_PATH, "a");
+    if (!f) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "could not save the mark");
+    }
+    fprintf(f, "%lld\t%s\n", (long long)time(NULL), note);
+    fclose(f);
+
+    // Protect the recording in progress. If it has only just started, whatever
+    // prompted the mark is probably in the one before it, so protect that too.
+    protect_file(r.current_file);
+    if (r.current_bytes < 60 * REC_BYTES_PER_SECOND) {
+        char dir[96], prev[64] = "";
+        strlcpy(dir, r.current_file, sizeof(dir));
+        char *slash = strrchr(dir, '/');
+        *slash = 0;
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        while (d && (e = readdir(d)) != NULL) {
+            if (is_wav(e->d_name) && strcmp(e->d_name, slash + 1) < 0 && strcmp(e->d_name, prev) > 0) {
+                strlcpy(prev, e->d_name, sizeof(prev));
+            }
+        }
+        if (d) {
+            closedir(d);
+        }
+        if (prev[0]) {
+            char path[200];
+            snprintf(path, sizeof(path), "%s/%s", dir, prev);
+            protect_file(path);
+        }
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// GET /api/marks?day=2026-12-16 -> [{"at":1797371840,"second":30320,"note":"..."}, ...]
+static esp_err_t h_marks(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[64], day[24] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "day", day, sizeof(day)) != ESP_OK || !safe_name(day)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad day");
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr_chunk(req, "[");
+    FILE *f = fopen(MARKS_PATH, "r");
+    char line[160];
+    bool first = true;
+    while (f && fgets(line, sizeof(line), f)) {
+        time_t at = atoll(line);
+        struct tm tm;
+        char its_day[16], esc[240], item[330];
+        localtime_r(&at, &tm);
+        strftime(its_day, sizeof(its_day), "%Y-%m-%d", &tm);
+        if (strcmp(its_day, day) != 0) {
+            continue;
+        }
+        char *note = strchr(line, '\t');
+        note = note ? note + 1 : "";
+        note[strcspn(note, "\r\n")] = 0;
+        json_str(esc, sizeof(esc), note);
+        snprintf(item, sizeof(item), "%s{\"at\":%lld,\"second\":%d,\"note\":\"%s\"}", first ? "" : ",", (long long)at,
+                 tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec, esc);
+        httpd_resp_sendstr_chunk(req, item);
+        first = false;
+    }
+    if (f) {
+        fclose(f);
+    }
+    httpd_resp_sendstr_chunk(req, "]");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+// ---- recording hours ---------------------------------------------------------------------
+
+// "0700" or "07:00" -> minutes after midnight, or -1 if it is not a time of day.
+static int clock_minutes(const char *text)
+{
+    int digits = 0, value = 0;
+    for (; *text; text++) {
+        if (isdigit((unsigned char)*text)) {
+            value = value * 10 + (*text - '0');
+            digits++;
+        }
+    }
+    return digits == 4 && value / 100 < 24 && value % 100 < 60 ? value / 100 * 60 + value % 100 : -1;
+}
+
+// GET /api/schedule -> {"on":false,"start":"07:00","end":"19:00"}
+// POST /api/schedule?on=1&start=07:00&end=19:00
+static esp_err_t h_schedule(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    bool on;
+    int start, end;
+    recorder_get_schedule(&on, &start, &end);
+    if (req->method == HTTP_POST) {
+        char q[64], v[12];
+        if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+        }
+        if (httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK) {
+            on = v[0] == '1';
+        }
+        if (httpd_query_key_value(q, "start", v, sizeof(v)) == ESP_OK && clock_minutes(v) >= 0) {
+            start = clock_minutes(v);
+        }
+        if (httpd_query_key_value(q, "end", v, sizeof(v)) == ESP_OK && clock_minutes(v) >= 0) {
+            end = clock_minutes(v);
+        }
+        if (recorder_set_schedule(on, start, end) != ESP_OK) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "the start and end times must be different times of day");
+        }
+    }
+    char out[80];
+    snprintf(out, sizeof(out), "{\"on\":%s,\"start\":\"%02d:%02d\",\"end\":\"%02d:%02d\"}", on ? "true" : "false",
+             start / 60, start % 60, end / 60, end % 60);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+// GET /api/more -> details that take a moment to work out
+static esp_err_t h_more(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char oldest[128] = "", out[200];
+    recorder_oldest(oldest, sizeof(oldest));
+    const char *name = oldest[0] ? oldest + strlen(REC_ROOT) + 1 : "";
+    snprintf(out, sizeof(out), "{\"next_delete\":\"%s\"}", name);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
 // ---- maintenance --------------------------------------------------------------------
 
 static void restart_task(void *arg)
@@ -894,7 +1277,7 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 32;
+    cfg.max_uri_handlers = 40;
     cfg.recv_wait_timeout = 15;                       // firmware uploads pause while flash is erased
     cfg.max_open_sockets = 10;
     cfg.lru_purge_enable = true;
@@ -914,6 +1297,14 @@ void web_start(void)
         { .uri = "/api/days", .method = HTTP_GET, .handler = h_days },
         { .uri = "/api/list", .method = HTTP_GET, .handler = h_list },
         { .uri = "/api/level", .method = HTTP_GET, .handler = h_level },
+        { .uri = "/api/levels", .method = HTTP_GET, .handler = h_levels },
+        { .uri = "/api/bulk", .method = HTTP_POST, .handler = h_bulk },
+        { .uri = "/api/pause", .method = HTTP_POST, .handler = h_pause },
+        { .uri = "/api/mark", .method = HTTP_POST, .handler = h_mark },
+        { .uri = "/api/marks", .method = HTTP_GET, .handler = h_marks },
+        { .uri = "/api/schedule", .method = HTTP_GET, .handler = h_schedule },
+        { .uri = "/api/schedule", .method = HTTP_POST, .handler = h_schedule },
+        { .uri = "/api/more", .method = HTTP_GET, .handler = h_more },
         { .uri = "/api/clip", .method = HTTP_GET, .handler = h_rec_get },
         { .uri = "/api/format", .method = HTTP_POST, .handler = h_format },
         { .uri = "/api/restart", .method = HTTP_POST, .handler = h_restart },

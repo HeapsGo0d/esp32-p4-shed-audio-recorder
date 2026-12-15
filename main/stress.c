@@ -1,6 +1,7 @@
 #include "stress.h"
 #include "board.h"
 #include "net.h"
+#include "recorder.h"
 #include "web.h"
 
 #include <fcntl.h>
@@ -71,6 +72,26 @@ static esp_err_t h_offline(httpd_req_t *req)
     xTaskCreate(offline_task, "offline", 4096, (void *)(intptr_t)s, 5, NULL);
     return ESP_OK;
 }
+
+#ifdef CONFIG_SHED_TEST_HOOKS
+// GET /dev/fail?kind=w&count=3: make card operations fail on purpose (test builds only).
+static esp_err_t h_fail(httpd_req_t *req)
+{
+    if (!web_authed(req)) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "login required");
+    }
+    char q[32], kind[4] = "", count[8] = "1";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "kind", kind, sizeof(kind));
+        httpd_query_key_value(q, "count", count, sizeof(count));
+    }
+    if (!kind[0] || !strchr("wius", kind[0])) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "kind is w, i, u or s");
+    }
+    recorder_test_fail(kind[0], atoi(count));
+    return httpd_resp_sendstr(req, "armed\n");
+}
+#endif
 
 static void drop_task(void *arg)
 {
@@ -314,6 +335,9 @@ void stress_register(httpd_handle_t srv)
         { .uri = "/dev/stress/file", .method = HTTP_GET, .handler = h_file },
         { .uri = "/dev/stress/cleanup", .method = HTTP_GET, .handler = h_cleanup },
         { .uri = "/dev/offline", .method = HTTP_GET, .handler = h_offline },
+#ifdef CONFIG_SHED_TEST_HOOKS
+        { .uri = "/dev/fail", .method = HTTP_GET, .handler = h_fail },
+#endif
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(srv, &uris[i]);

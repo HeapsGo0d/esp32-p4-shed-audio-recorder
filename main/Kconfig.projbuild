@@ -26,6 +26,10 @@ menu "Shed recorder"
         int "TEST ONLY: keep at most this many recordings (0 = limited by card space)"
         default 0
 
+    config SHED_TEST_HOOKS
+        bool "TEST ONLY: endpoints that make card operations fail on purpose"
+        default n
+
     config SHED_TEST_SESSION
         string "TEST ONLY: fixed 32-character session id accepted without a password"
         default ""

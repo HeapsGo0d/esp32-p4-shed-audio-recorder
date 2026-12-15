@@ -67,6 +67,29 @@ details.card summary { cursor: pointer; font-weight: 600; }
 .set input[type=text], .set input[type=password], .set select { padding: 7px 8px; min-width: 0; flex: 1 1 160px; }
 .set .msg { font-size: 14px; min-height: 1.2em; margin-top: 6px; }
 .banner { background: var(--warn); color: #fff; padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 14px; }
+.pausebar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.pausebar select { padding: 9px 8px; font: inherit; border-radius: 9px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+.banner button { margin-left: 8px; }
+.usebar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--line); margin-top: 6px; }
+.usebar i { display: block; height: 100%; }
+.usebar .u-rec { background: var(--accent); }
+.usebar .u-keep { background: var(--warn); }
+.uselegend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 13px; margin-top: 6px; }
+.uselegend b { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
+#timeline { width: 100%; height: 84px; display: block; cursor: pointer; touch-action: manipulation; }
+.tlhead { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; margin-bottom: 4px; }
+.bulk { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-bottom: 10px; }
+.bulk label { display: flex; align-items: center; gap: 6px; margin-right: auto; }
+.row input[type=checkbox], .bulk input[type=checkbox] { width: 20px; height: 20px; padding: 0; flex: none; }
+.days button small { display: block; font-size: 11px; opacity: .8; }
+.marks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.marks span { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 10px; font-size: 14px; }
+.marks button { border: 0; background: none; padding: 4px 6px; min-height: 0; }
+details.more { margin-top: 10px; }
+details.more summary { cursor: pointer; color: var(--muted); font-size: 14px; }
+details.more dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 10px 0 0; font-size: 14px; }
+details.more dt { color: var(--muted); }
+details.more dd { margin: 0; }
 .foot { margin-top: 22px; display: flex; gap: 8px; justify-content: flex-end; }
 </style>
 </head>
@@ -86,7 +109,27 @@ details.card summary { cursor: pointer; font-weight: 600; }
   <section id="app" hidden>
     <h1><span class="dot" id="dot"></span><span id="headline">Shed recorder</span></h1>
     <div class="card stats" id="stats"></div>
+    <div class="card" style="margin-top:10px">
+      <div class="tlhead"><span id="usehead">Card</span><span id="usetext"></span></div>
+      <div class="usebar" role="img" aria-label="Card use"><i class="u-rec" id="userec"></i><i class="u-keep" id="usekeep"></i></div>
+      <div class="warn" id="usewarn" style="font-size:14px;margin-top:6px" hidden></div>
+      <div class="uselegend"><span><b style="background:var(--accent)"></b>Recordings</span><span><b style="background:var(--warn)"></b>Protected</span><span><b style="background:var(--line)"></b>Free</span></div>
+    </div>
+    <details class="more" id="more"><summary>More details</summary><dl id="moredl"></dl></details>
+    <div class="pausebar" id="pausebar">
+      <select id="pausefor" aria-label="Pause length">
+        <option value="60">Pause for 1 hour</option>
+        <option value="240">Pause for 4 hours</option>
+        <option value="-1">Pause until I resume</option>
+      </select>
+      <button id="pausebtn">Pause recording</button>
+      <button id="markbtn">Mark this moment</button>
+      <span id="pausemsg" style="color:var(--warn);font-size:14px"></span>
+    </div>
 
+    <div class="banner" id="pausebanner" hidden><span id="pausetext"></span><button id="resumebtn">Resume now</button></div>
+    <div class="banner" id="micbanner" hidden></div>
+    <div class="banner" id="faultbanner" hidden>Card problem: the recorder could not save to the card just now. Recent audio may be missing. If this stays, the card may be failing or loose.</div>
     <div class="banner" id="hotbanner" hidden>The recorder is not on your Wi-Fi. Its setup hotspot is open; fix the details under Controller below.</div>
     <div class="card level">
       <small><span id="levelname0">Left microphone (ICS-43434)</span><span id="leveltext0"></span></small>
@@ -100,6 +143,11 @@ details.card summary { cursor: pointer; font-weight: 600; }
 
     <h2>Recordings</h2>
     <div class="days" id="days"></div>
+    <div class="card" id="tlcard" style="margin-top:10px">
+      <div class="tlhead"><span>Loudness through the day (tap to play from that time)</span><span id="tltext"></span></div>
+      <canvas id="timeline" role="img" aria-label="Loudness through the day"></canvas>
+      <div class="marks" id="marks"></div>
+    </div>
     <div class="tools" id="tools">
       <label for="tfrom">From</label><input id="tfrom" type="time" step="1">
       <button id="jump">Play from here</button>
@@ -107,7 +155,15 @@ details.card summary { cursor: pointer; font-weight: 600; }
       <button id="clip">Download clip</button>
       <span id="toolmsg"></span>
     </div>
-    <div class="card" id="files" style="margin-top:10px"></div>
+    <div class="card" style="margin-top:10px">
+      <div class="bulk" id="bulk">
+        <label><input type="checkbox" id="selall"> <span id="selcount">Select all</span></label>
+        <button id="bulkkeep" disabled>Protect</button>
+        <button id="bulkfree" disabled>Unprotect</button>
+        <button id="bulkdel" disabled>Delete</button>
+      </div>
+      <div id="files"></div>
+    </div>
 
     <details class="card" id="controller">
       <summary>Controller</summary>
@@ -125,6 +181,17 @@ details.card summary { cursor: pointer; font-weight: 600; }
           <button id="micsave">Save and restart</button>
         </div>
         <div class="msg" id="micmsg"></div>
+      </div>
+
+      <div class="set">
+        <h3>Recording hours</h3>
+        <p>When switched on, the recorder only records between these times each day and is silent the rest. The end time can be past midnight.</p>
+        <div class="row">
+          <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="schedon" style="width:20px;height:20px"> Only record from</label>
+          <input id="schedstart" type="time" aria-label="Start time"> <span>to</span> <input id="schedend" type="time" aria-label="End time">
+          <button id="schedsave">Save</button>
+        </div>
+        <div class="msg" id="schedmsg"></div>
       </div>
 
       <div class="set">
@@ -246,7 +313,7 @@ async function loadWifi(scan) {
     for (const n of w.networks) sel.add(new Option(`${n.ssid}  (${signalWord(n.rssi)})`, n.ssid));
   }
 }
-$('controller').addEventListener('toggle', () => { if ($('controller').open) { loadMic().catch(() => {}); loadWifi(true).catch(() => {}); } });
+$('controller').addEventListener('toggle', () => { if ($('controller').open) { loadMic().catch(() => {}); loadSchedule().catch(() => {}); loadWifi(true).catch(() => {}); } });
 $('wscan').onclick = () => { $('wnets').innerHTML = '<option>Looking for networks…</option>'; loadWifi(true).catch(() => {}); };
 $('wnets').onchange = () => { if ($('wnets').value) { $('wssid').value = $('wnets').value; $('wpass').focus(); } };
 
@@ -323,47 +390,145 @@ $('logout').onclick = async () => { await api('/api/logout', { method: 'POST' })
 const clock = name => `${name.slice(9, 11)}:${name.slice(11, 13)}:${name.slice(13, 15)}`;
 const startOf = name => +name.slice(9, 11) * 3600 + +name.slice(11, 13) * 60 + +name.slice(13, 15);
 const secsOf = v => { const p = v.split(':').map(Number); return v ? p[0] * 3600 + p[1] * 60 + (p[2] || 0) : NaN; };
+const hm = s => { const m = Math.round(s / 60); return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}m`; };
+const hhmmss = t => [t / 3600, t / 60 % 60, t % 60].map(v => String(Math.floor(v)).padStart(2, '0')).join(':');
 const dur = s => s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`;
 
 const signalWord = r => !r ? 'not known' : r >= -60 ? 'strong' : r >= -70 ? 'good' : r >= -80 ? 'fair' : 'weak';
 
-let lastStatus = null;
+let lastStatus = null, dayList = [], historyText = '…', historySub = 'history on the card';
+
+// Card use: recordings, protected recordings and free space as one bar.
+function drawUse() {
+  const s = lastStatus;
+  if (!s || !s.card_total_mb) return;
+  const all = dayList.reduce((a, d) => a + d.mb, 0), kept = dayList.reduce((a, d) => a + d.protected_mb, 0);
+  const pct = mb => Math.max(0, Math.min(100, mb / s.card_total_mb * 100));
+  $('userec').style.width = pct(all - kept) + '%';
+  $('usekeep').style.width = pct(kept) + '%';
+  $('usehead').textContent = `Card: ${(s.card_total_mb / 1024).toFixed(0)} GB`;
+  const keptShare = kept / s.card_total_mb;
+  $('usewarn').hidden = keptShare < 0.5;
+  $('usewarn').textContent = `Protected recordings fill ${(keptShare * 100).toFixed(0)}% of the card. They are never deleted automatically, so the rolling history is getting shorter; if they fill the card, recording stops.`;
+  $('usetext').textContent = `${((all - kept) / 1024).toFixed(1)} GB recordings, ${(kept / 1024).toFixed(1)} GB protected, ${(s.card_free_mb / 1024).toFixed(1)} GB free`;
+}
+
+// The slower-to-gather details, fetched only when the fold is open.
+let nextDelete = null;
+async function drawMore() {
+  const s = lastStatus;
+  if (!s) return;
+  if (nextDelete === null) { nextDelete = ''; api('/api/more').then(m => { nextDelete = m.next_delete; drawMore(); }).catch(() => {}); }
+  const perDayMb = 86400 * 0.18310546875, room = s.card_free_mb - 2 * s.file_seconds * 0.18310546875 - 64;
+  const when = room > 0 ? `in about ${hm(room / perDayMb * 86400)}, when the card fills` : 'when the next recording starts';
+  const nd = nextDelete ? `${nextDelete.replace('/', ' ').replace(/\d{8}T(\d\d)(\d\d)(\d\d).*/, '$1:$2:$3')} (${when})` : 'nothing yet';
+  const rows = [
+    ['Next to be deleted', nd],
+    ['Slowest card write', `${s.max_write_ms} ms since start (over 500 ms would suggest a tired card)`],
+    ['Buffer peak', `${(s.buffer_high_water_kb / s.buffer_size_kb * 100).toFixed(0)}% of ${(s.buffer_size_kb / 1024).toFixed(0)} MB (audio is lost only at 100%)`],
+    ['Card errors', `${s.write_errors} since start`],
+    ['Wi-Fi drops', `${s.wifi_drops} since start`],
+    ['Recordings started', `${s.files_started} since start, ${s.files_deleted} old ones deleted`],
+    ['Last start', `${s.restart_reason}, ${dur(s.uptime_s)} ago`],
+  ];
+  $('moredl').innerHTML = rows.map(r => `<dt>${r[0]}</dt><dd>${r[1]}</dd>`).join('');
+}
+$('more').addEventListener('toggle', () => { if ($('more').open) { nextDelete = null; drawMore(); } });
+
+$('markbtn').onclick = async () => {
+  const note = prompt('Mark this moment. Add a note if you like (the recording will be protected):', '');
+  if (note === null) return;
+  try { await api('/api/mark', { method: 'POST', body: note.slice(0, 90) }); $('pausemsg').textContent = ''; await refreshDays(); }
+  catch (e) { $('pausemsg').textContent = e.message; }
+};
+
+async function loadSchedule() {
+  const c = await api('/api/schedule');
+  $('schedon').checked = c.on; $('schedstart').value = c.start; $('schedend').value = c.end;
+}
+$('schedsave').onclick = async () => {
+  try {
+    await api(`/api/schedule?on=${$('schedon').checked ? 1 : 0}&start=${$('schedstart').value.replace(':', '')}&end=${$('schedend').value.replace(':', '')}`, { method: 'POST' });
+    say('schedmsg', $('schedon').checked ? `Saved. Recording only from ${$('schedstart').value} to ${$('schedend').value}.` : 'Saved. Recording around the clock.');
+    setTimeout(() => refreshStatus().catch(() => {}), 400);
+  } catch (e) { say('schedmsg', e.message, true); }
+};
+
+$('pausebtn').onclick = async () => {
+  const v = $('pausefor').value, label = $('pausefor').selectedOptions[0].textContent.toLowerCase();
+  if (!confirm(`${label[0].toUpperCase() + label.slice(1)}? Nothing will be recorded during that time.`)) return;
+  try { await api('/api/pause?minutes=' + v, { method: 'POST' }); $('pausemsg').textContent = ''; }
+  catch (e) { $('pausemsg').textContent = e.message; }
+  setTimeout(() => refreshStatus().catch(() => {}), 400);
+};
+$('resumebtn').onclick = async () => {
+  await api('/api/pause?minutes=0', { method: 'POST' });
+  setTimeout(() => refreshStatus().catch(() => {}), 400);
+};
 
 async function refreshStatus() {
   const s = await api('/api/status');
   $('dot').className = 'dot' + (s.recording ? ' on' : '');
-  $('headline').textContent = s.recording ? 'Recording' : 'Not recording';
+  $('headline').textContent = s.recording ? 'Recording' : s.paused ? 'Paused' : 'Not recording';
+  $('pausebanner').hidden = !s.paused;
+  $('pausebar').hidden = s.paused;
+  $('resumebtn').hidden = s.pause_reason === 2;
+  const which = ['', 'The left microphone is', 'The right microphone is', 'Both microphones are'][s.mic_fault];
+  $('micbanner').hidden = !s.mic_fault;
+  $('micbanner').textContent = s.mic_fault === 3 ? 'Both microphones are silent. Check their power and wiring.'
+    : s.mic_fault ? `${which} silent or much quieter than the other. Check its wiring.` : '';
+  if (s.pause_reason === 2) {
+    $('pausetext').textContent = 'Outside the recording hours set under Controller. Nothing is being saved.';
+  } else if (s.paused) {
+    const end = s.pause_end ? new Date(s.pause_end * 1000) : null;
+    $('pausetext').textContent = 'Recording is paused ' + (end
+      ? `until ${end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${end.toDateString() === new Date().toDateString() ? '' : ' on ' + end.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}.`
+      : 'until you resume it.') + ' Nothing is being saved.';
+  }
   const perDayMb = 86400 * 0.18310546875;   // 48 kHz 16-bit stereo
   const lost = s.overrun_frames / 48000;
   const cell = (v, label, bad) => `<div><b class="${bad ? 'warn' : ''}">${v}</b><span>${label}</span></div>`;
   $('stats').innerHTML =
     cell(s.time ? s.time.slice(11, 19) : 'unknown', s.time ? s.time.slice(0, 10) : 'clock not set yet', !s.time) +
-    cell((s.card_free_mb / 1024).toFixed(1) + ' GB', `free of ${(s.card_total_mb / 1024).toFixed(0)} GB`) +
-    cell((s.card_total_mb / perDayMb).toFixed(1) + ' days', 'history the card holds') +
+    cell(historyText, historySub) +
+    cell((s.card_total_mb / perDayMb).toFixed(1) + ' days', 'the card holds when full') +
     cell(lost ? lost.toFixed(1) + ' s' : 'none', 'audio lost since start', lost > 0) +
     cell(s.write_errors || 'none', 'card write errors', s.write_errors > 0) +
     cell(s.wifi_rssi ? s.wifi_rssi + ' dBm' : 'unknown', 'Wi-Fi signal: ' + signalWord(s.wifi_rssi), s.wifi_rssi < -80) +
     cell(dur(s.uptime_s), 'running');
   lastStatus = s;
+  drawUse();
+  if ($('more').open) drawMore();
   $('hotbanner').hidden = !s.hotspot;
+  $('faultbanner').hidden = !s.storage_fault;
   $('ctlinfo').textContent = (s.ip ? `Address ${s.ip} (also http://sound.local)` : 'Not connected to Wi-Fi') +
-    `. Firmware built ${s.build}.`;
+    `. Firmware built ${s.build}. Last start: ${s.restart_reason}, ${dur(s.uptime_s)} ago.`;
   $('build').textContent = s.build;
   return s;
 }
 
 async function refreshDays() {
   const days = (await api('/api/days')).sort((a, b) => b.day.localeCompare(a.day));
+  dayList = days;
+  // History on the card: from the oldest dated recording to now.
+  const dated = days.filter(d => d.day !== 'unsynced'), oldest = dated[dated.length - 1];
+  if (oldest && oldest.first.length >= 15) {
+    const f = oldest.first, from = new Date(`${oldest.day}T${f.slice(9, 11)}:${f.slice(11, 13)}:${f.slice(13, 15)}`);
+    const span = (Date.now() - from) / 1000, total = dated.reduce((a, d) => a + d.seconds, 0);
+    historyText = span >= 86400 ? `${Math.floor(span / 86400)}d ${Math.floor(span % 86400 / 3600)}h` : hm(span);
+    historySub = `history, back to ${from.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} ${f.slice(9, 11)}:${f.slice(11, 13)} (${hm(total)} recorded)`;
+  } else { historyText = 'none'; historySub = 'history on the card'; }
+  drawUse();
   if (!day || !days.some(d => d.day === day)) day = days[0]?.day || null;
   $('days').innerHTML = '';
   for (const d of days) {
     const b = document.createElement('button');
-    b.textContent = d.day === 'unsynced' ? 'Undated' : d.day;
+    b.innerHTML = `${d.day === 'unsynced' ? 'Undated' : d.day}<small>${hm(d.seconds)} recorded</small>`;
     b.className = d.day === day ? 'sel' : '';
     b.onclick = () => { day = d.day; refreshDays(); };
     $('days').append(b);
   }
-  await refreshFiles();
+  await Promise.all([refreshFiles(), refreshTimeline()]);
 }
 
 async function refreshFiles() {
@@ -372,6 +537,8 @@ async function refreshFiles() {
   const files = (await api('/api/list?day=' + day)).sort((a, b) => b.name.localeCompare(a.name));
   const dated = day !== 'unsynced';
   $('tools').style.display = dated ? '' : 'none';
+  $('tlcard').style.display = dated ? '' : 'none';
+  const keepTicks = new Set([...document.querySelectorAll('#files input:checked')].map(c => c.value));
   dayFiles = dated ? files.map(f => ({ ...f, start: startOf(f.name) })) : [];
   box.innerHTML = '';
   for (const f of files) {
@@ -379,8 +546,16 @@ async function refreshFiles() {
     const row = document.createElement('div');
     row.className = 'row' + (playing === url ? ' playing' : '');
     const label = day === 'unsynced' ? f.name.replace('.wav', '') : clock(f.name);
-    row.innerHTML = `<div class="when"><b>${label}</b>${f.recording ? '<span class="tag">recording</span>' : ''}
-        <small>${dur(f.seconds)} · ${f.mb.toFixed(0)} MB</small></div>`;
+    const tick = document.createElement('input');
+    tick.type = 'checkbox'; tick.value = f.name; tick.setAttribute('aria-label', 'Select ' + label);
+    tick.disabled = f.recording;                    // the file being recorded cannot be changed in bulk
+    tick.dataset.kept = f.protected ? 1 : '';
+    tick.dataset.secs = f.seconds;
+    tick.checked = keepTicks.has(f.name) && !tick.disabled;
+    tick.onchange = bulkState;
+    row.append(tick);
+    row.insertAdjacentHTML('beforeend', `<div class="when"><b>${label}</b>${f.recording ? '<span class="tag">recording</span>' : ''}
+        <small>${dur(f.seconds)} · ${f.mb.toFixed(0)} MB</small></div>`);
     const mk = (text, title, fn) => { const b = document.createElement('button'); b.className = 'icon';
       b.textContent = text; b.title = title; b.setAttribute('aria-label', title); b.onclick = fn; row.append(b); return b; };
     mk('▶', 'Play', () => play(url, `${day} ${label}`));
@@ -395,7 +570,113 @@ async function refreshFiles() {
     box.append(row);
   }
   if (!files.length) box.textContent = 'No recordings on this day.';
+  bulkState();
 }
+
+// ---- select several recordings ----
+const ticks = () => [...document.querySelectorAll('#files input[type=checkbox]')];
+function bulkState() {
+  const all = ticks().filter(c => !c.disabled), on = all.filter(c => c.checked);
+  const deletable = on.filter(c => !c.dataset.kept);
+  $('selall').checked = all.length > 0 && on.length === all.length;
+  $('selall').indeterminate = on.length > 0 && on.length < all.length;
+  $('selcount').textContent = on.length ? `${on.length} selected` : 'Select all';
+  $('bulkkeep').disabled = !on.some(c => !c.dataset.kept);
+  $('bulkfree').disabled = !on.some(c => c.dataset.kept);
+  $('bulkdel').disabled = !deletable.length;
+  $('bulkdel').textContent = deletable.length ? `Delete ${deletable.length}` : 'Delete';
+}
+$('selall').onchange = () => { ticks().forEach(c => { if (!c.disabled) c.checked = $('selall').checked; }); bulkState(); };
+async function bulk(action, list) {
+  const r = await api(`/api/bulk?day=${day}&action=${action}`, { method: 'POST', body: list.map(c => c.value).join('\n') });
+  ticks().forEach(c => { c.checked = false; });
+  await refreshDays();
+  return r;
+}
+$('bulkkeep').onclick = () => bulk('protect', ticks().filter(c => c.checked && !c.dataset.kept));
+$('bulkfree').onclick = () => bulk('unprotect', ticks().filter(c => c.checked && c.dataset.kept));
+$('bulkdel').onclick = async () => {
+  // Protected recordings are never deleted, even when ticked.
+  const list = ticks().filter(c => c.checked && !c.dataset.kept), kept = ticks().filter(c => c.checked && c.dataset.kept).length;
+  const secs = list.reduce((a, c) => a + +c.dataset.secs, 0);
+  if (!confirm(`Delete ${list.length} recording${list.length > 1 ? 's' : ''} (${hm(secs)}) from ${day}?` +
+      (kept ? `\n${kept} protected recording${kept > 1 ? 's are' : ' is'} ticked and will be kept.` : '') + '\nThis cannot be undone.')) return;
+  const r = await bulk('delete', list);
+  if (r.skipped) alert(`${r.done} deleted, ${r.skipped} could not be deleted.`);
+};
+
+// ---- loudness through the day ----
+let tlData = null, dayMarks = [];
+async function refreshTimeline() {
+  if (!day || day === 'unsynced') { tlData = null; dayMarks = []; return; }
+  const [r, marks] = await Promise.all([fetch('/api/levels?day=' + day), api('/api/marks?day=' + day).catch(() => [])]);
+  tlData = r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
+  dayMarks = marks;
+  drawTimeline();
+  const box = $('marks');
+  box.innerHTML = '';
+  for (const m of marks) {
+    const chip = document.createElement('span'), go = document.createElement('button'), rm = document.createElement('button');
+    chip.textContent = `${hhmmss(m.second).slice(0, 5)}${m.note ? ' ' + m.note : ''} `;
+    go.textContent = '▶'; go.title = 'Play from 30 seconds before this mark'; go.setAttribute('aria-label', go.title);
+    go.onclick = () => playAt(Math.max(0, m.second - 30));
+    rm.textContent = '✕'; rm.title = 'Remove this mark (the recording stays protected)'; rm.setAttribute('aria-label', rm.title);
+    rm.onclick = async () => { if (confirm('Remove this mark? The recording stays protected.')) { await api('/api/mark?delete=' + m.at, { method: 'POST' }); refreshTimeline(); } };
+    chip.append(go, rm);
+    box.append(chip);
+  }
+}
+// Play from a time of day, if anything was recorded then.
+function playAt(t) {
+  const f = dayFiles.find(f => f.start <= t && t < f.start + f.seconds);
+  drawTimeline(t);
+  $('tfrom').value = hhmmss(t);
+  if (!f) { $('toolmsg').textContent = `Nothing was recorded at ${hhmmss(t)} on this day.`; return; }
+  $('toolmsg').textContent = '';
+  play(`/rec/${day}/${f.name}`, `${day} ${hhmmss(t)}`, t - f.start);
+}
+function drawTimeline(markAt) {
+  const c = $('timeline'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w) return;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d'), css = getComputedStyle(document.documentElement);
+  const col = n => css.getPropertyValue(n).trim();
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  const base = h - 14, floor = -70;                    // dB shown: -70 (bottom) to 0 (top)
+  let covered = 0, loud = 0, loudAt = -1;
+  if (tlData) {
+    const slots = tlData.length / 2;
+    for (let i = 0; i < slots; i++) if (tlData[i * 2]) { covered++; if (!loud || tlData[i * 2] < loud) { loud = tlData[i * 2]; loudAt = i; } }
+    for (let x = 0; x < w; x++) {
+      // Each pixel column covers several 10-second slots: show the loudest peak and the mean average.
+      const a = Math.floor(x / w * slots), b = Math.max(a + 1, Math.floor((x + 1) / w * slots));
+      let peak = 0, sum = 0, n = 0;
+      for (let i = a; i < b; i++) { const p = tlData[i * 2]; if (p) { peak = !peak || p < peak ? p : peak; sum += tlData[i * 2 + 1]; n++; } }
+      if (!n) continue;
+      const y = v => base * Math.max(0, Math.min(1, (-(v - 1) / 2 - floor) / -floor));
+      g.fillStyle = col('--line'); g.fillRect(x, base - y(peak), 1, y(peak));
+      g.fillStyle = col('--accent'); g.fillRect(x, base - y(sum / n), 1, y(sum / n));
+    }
+  }
+  g.fillStyle = col('--muted'); g.font = '11px system-ui, sans-serif'; g.textBaseline = 'bottom';
+  for (let hr = 0; hr <= 24; hr += 3) {
+    const x = hr / 24 * w;
+    g.fillRect(Math.min(x, w - 1), base, 1, 3);
+    g.textAlign = hr === 0 ? 'left' : hr === 24 ? 'right' : 'center';
+    g.fillText(hr === 24 ? '' : hr + ':00', x, h);
+  }
+  g.fillStyle = col('--warn');
+  for (const m of dayMarks) { const x = m.second / 86400 * w; g.fillRect(x, 0, 2, base); g.beginPath(); g.arc(x + 1, 4, 4, 0, 7); g.fill(); }
+  if (markAt != null) { g.fillStyle = col('--rec'); g.fillRect(markAt / 86400 * w, 0, 2, base); }
+  $('tltext').textContent = !covered ? 'No loudness data for this day'
+    : `${hm(covered * 10)} covered · loudest ${(-(loud - 1) / 2).toFixed(0)} dB at ${hhmmss(loudAt * 10).slice(0, 5)}`;
+}
+$('timeline').onclick = e => {
+  const box = $('timeline').getBoundingClientRect(), t = Math.floor((e.clientX - box.left) / box.width * 86400);
+  playAt(t);
+};
+window.addEventListener('resize', () => drawTimeline());
 
 function play(url, label, offset) {
   playing = url;

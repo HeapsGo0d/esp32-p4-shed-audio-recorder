@@ -1,2 +1,3 @@
+# WARNING: this caps the card at 5 recordings and DELETES older ones. Only for a card with nothing worth keeping.
 CONFIG_SHED_FILE_SECONDS=60
 CONFIG_SHED_TEST_MAX_FILES=5

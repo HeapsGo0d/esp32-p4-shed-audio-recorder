@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -94,6 +95,37 @@ static int s_n_pending;
 static float s_mean_square[AUDIO_CHANNELS];
 static volatile StreamBufferHandle_t s_live_sink;
 
+// Pause state. The writer task decides; the capture task only reads s_paused.
+enum { PAUSE_OFF, PAUSE_TIMED, PAUSE_UNTIL_RESUMED };
+static volatile uint8_t s_pause_mode;
+static volatile int64_t s_pause_end;         // wall-clock second a timed pause ends
+static volatile bool s_paused;
+static volatile bool s_sched_on;
+static volatile int s_sched_start = 7 * 60, s_sched_end = 19 * 60;
+
+// Loudness, one entry per second, handed from the capture task to the writer task.
+typedef struct {
+    int64_t end_us;                           // monotonic time at the end of the second
+    uint8_t peak, average;                    // encoded as in recorder.h
+} level_t;
+#define LEVEL_QUEUE 64
+static level_t s_levels[LEVEL_QUEUE];
+static volatile unsigned s_level_head, s_level_tail;
+
+// ---- deliberate failures, for testing only ---------------------------------------------
+
+#ifdef CONFIG_SHED_TEST_HOOKS
+static volatile int s_fail_write, s_fail_info, s_fail_unlink, s_fail_sync;
+
+void recorder_test_fail(char kind, int count)
+{
+    *(kind == 'w' ? &s_fail_write : kind == 'i' ? &s_fail_info : kind == 'u' ? &s_fail_unlink : &s_fail_sync) = count;
+}
+#define TEST_FAILS(counter) ((counter) > 0 && (counter)-- > 0 && (errno = EIO))
+#else
+#define TEST_FAILS(counter) false
+#endif
+
 // ---- WAV header -------------------------------------------------------------
 
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -138,10 +170,11 @@ static uint32_t journal_crc(const journal_t *j)
     return esp_rom_crc32_le(0, (const uint8_t *)j, offsetof(journal_t, crc));
 }
 
-static void journal_write(bool open, const char *path, uint32_t data_bytes, int64_t start_wall_s)
+// Returns false if the entry could not be saved; the previous entry is still intact then.
+static bool journal_write(bool open, const char *path, uint32_t data_bytes, int64_t start_wall_s)
 {
     if (s_journal_fd < 0) {
-        return;
+        return false;
     }
     uint8_t slot[JOURNAL_SLOT] = { 0 };
     journal_t j = { .magic = JOURNAL_MAGIC, .seq = ++s_journal_seq, .open = open, .data_bytes = data_bytes,
@@ -150,9 +183,20 @@ static void journal_write(bool open, const char *path, uint32_t data_bytes, int6
     j.crc = journal_crc(&j);
     memcpy(slot, &j, sizeof(j));
     // Two alternating slots, so a write cut short by power loss leaves the other intact.
-    lseek(s_journal_fd, (s_journal_seq % 2) * JOURNAL_SLOT, SEEK_SET);
-    write(s_journal_fd, slot, sizeof(slot));
-    fsync(s_journal_fd);
+    bool ok = lseek(s_journal_fd, (s_journal_seq % 2) * JOURNAL_SLOT, SEEK_SET) >= 0 &&
+              write(s_journal_fd, slot, sizeof(slot)) == sizeof(slot) && fsync(s_journal_fd) == 0;
+    if (!ok) {
+        ESP_LOGE(TAG, "journal save failed: errno %d", errno);
+    }
+    return ok;
+}
+
+// Record that a card operation failed. Shown on the web page until the card works again.
+static void storage_failed(const char *what)
+{
+    s_st.write_errors++;
+    s_st.storage_fault = true;
+    ESP_LOGE(TAG, "RESULT storage fault: %s (errno %d)", what, errno);
 }
 
 static bool journal_read(journal_t *out)
@@ -219,6 +263,19 @@ static bool dated_path(time_t t, char *out, size_t len)
     return stat(out, &st) != 0;                               // never overwrite an existing recording
 }
 
+// Rename a recording, taking its "protected" marker with it.
+static int rename_recording(const char *from, const char *to)
+{
+    if (rename(from, to) != 0) {
+        return -1;
+    }
+    char keep_from[112], keep_to[112];
+    snprintf(keep_from, sizeof(keep_from), "%s.keep", from);
+    snprintf(keep_to, sizeof(keep_to), "%s.keep", to);
+    rename(keep_from, keep_to);                               // fails harmlessly when not protected
+    return 0;
+}
+
 // Give files recorded before the clock was known their proper names.
 static void rename_pending(void)
 {
@@ -227,7 +284,7 @@ static void rename_pending(void)
     }
     for (int i = 0; i < s_n_pending; i++) {
         char to[96];
-        if (dated_path(wall_time_of(s_pending[i].start_us), to, sizeof(to)) && rename(s_pending[i].path, to) == 0) {
+        if (dated_path(wall_time_of(s_pending[i].start_us), to, sizeof(to)) && rename_recording(s_pending[i].path, to) == 0) {
             ESP_LOGI(TAG, "renamed %s -> %s", s_pending[i].path, to);
         } else {
             ESP_LOGW(TAG, "left %s in place", s_pending[i].path);
@@ -254,7 +311,7 @@ static void recover(void)
         char to[96] = "";
         bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
         if (stat(j.path, &st) == 0 && unsynced) {
-            if (j.start_wall_s && dated_path(j.start_wall_s, to, sizeof(to)) && rename(j.path, to) == 0) {
+            if (j.start_wall_s && dated_path(j.start_wall_s, to, sizeof(to)) && rename_recording(j.path, to) == 0) {
                 ESP_LOGI(TAG, "renamed %s -> %s", j.path, to);
             } else {
                 ESP_LOGW(TAG, "could not date %s (start %lld, target '%s', errno %d)",
@@ -341,13 +398,47 @@ static int find_oldest(char *out, size_t len)
     return count;
 }
 
+// A day folder with no recordings left: remove the loudness file and the folder.
+void recorder_tidy_day(const char *day_dir)
+{
+    DIR *d = opendir(day_dir);
+    if (!d) {
+        return;
+    }
+    struct dirent *f;
+    bool any = false;
+    while ((f = readdir(d)) != NULL && !any) {
+        size_t n = strlen(f->d_name);
+        any = n > 4 && strcmp(f->d_name + n - 4, ".wav") == 0;
+    }
+    closedir(d);
+    if (!any) {
+        char path[160];
+        snprintf(path, sizeof(path), "%s/" REC_LEVELS_FILE, day_dir);
+        unlink(path);
+        rmdir(day_dir);                                       // fails harmlessly if anything else is there
+    }
+}
+
+void recorder_oldest(char *out, size_t len)
+{
+    out[0] = 0;
+    find_oldest(out, len);
+}
+
 static void make_room(void)
 {
     // Keep room for the new file plus one more, so preallocation always finds contiguous space.
     const uint64_t need = 2ULL * (WAV_HEADER + FILE_DATA_BYTES) + 64ULL * 1024 * 1024;
     for (int guard = 0; guard < 500; guard++) {
         uint64_t total = 0, free_bytes = 0;
-        esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_bytes);
+        // Never delete on a doubtful reading: a card that cannot say how full it is
+        // must not be treated as full.
+        if (TEST_FAILS(s_fail_info) || esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_bytes) != ESP_OK ||
+            total == 0 || free_bytes > total) {
+            storage_failed("card did not report its free space; nothing deleted");
+            return;
+        }
         s_st.card_total_mb = total >> 20;
         s_st.card_free_mb = free_bytes >> 20;
         char oldest[128];
@@ -360,19 +451,35 @@ static void make_room(void)
             ESP_LOGE(TAG, "card is full and nothing can be deleted");
             return;
         }
-        unlink(oldest);
+        if (TEST_FAILS(s_fail_unlink) || unlink(oldest) != 0) {
+            storage_failed("could not delete the oldest recording");
+            return;                                           // do not move on to newer files
+        }
         s_st.files_deleted++;
         ESP_LOGW(TAG, "retention: deleted %s", oldest);
         *strrchr(oldest, '/') = 0;
-        rmdir(oldest);                                        // only succeeds once the day folder is empty
+        recorder_tidy_day(oldest);
     }
 }
 
 // ---- tasks ------------------------------------------------------------------
 
+// 16-bit sample magnitude -> one byte: 1 is full scale, each step is half a dB quieter.
+static uint8_t level_code(double magnitude)
+{
+    if (magnitude < 1) {
+        return 255;
+    }
+    int code = 1 + (int)lround(-40.0 * log10(magnitude / 32768.0));
+    return code < 1 ? 1 : code > 255 ? 255 : code;
+}
+
 static void capture_task(void *arg)
 {
     static int16_t block[CAPTURE_FRAMES * AUDIO_CHANNELS];
+    int32_t sec_peak = 0, sec_frames = 0;
+    int fault_blocks = 0, fault_kind = 0, fault_seconds = 0;
+    uint64_t sec_squares = 0;
     s_capture_start_us = esp_timer_get_time();
     while (true) {
         if (audio_src_read(block, CAPTURE_FRAMES) != ESP_OK) {
@@ -396,6 +503,55 @@ static void capture_task(void *arg)
             s_st.level_peak[ch] = peak > held ? (peak > 32767 ? 32767 : peak) : held;
             s_st.level_rms[ch] = (int16_t)sqrtf(s_mean_square[ch]);
         }
+        // Once a second, with the two external mics: is one silent or far quieter than the other?
+        if (++fault_blocks >= AUDIO_RATE_HZ / CAPTURE_FRAMES) {
+            fault_blocks = 0;
+            float l = s_mean_square[0], r = s_mean_square[1];
+            int bad = !audio_src_external() ? 0
+                      : (l < 1 && r < 1) ? 3                  // below one step of the scale: no signal at all
+                      : (l < 1 || l * 31.6f < r) ? 1          // 15 dB quieter than the other
+                      : (r < 1 || r * 31.6f < l) ? 2 : 0;
+            if (bad && bad == fault_kind) {
+                if (++fault_seconds >= 30) {
+                    s_st.mic_fault = bad;                     // sustained: not just a sound close to one mic
+                }
+            } else {
+                fault_kind = bad;
+                fault_seconds = 0;
+                if (!bad) {
+                    s_st.mic_fault = 0;
+                }
+            }
+        }
+        if (s_paused) {
+            // Paused: the microphones are still read (so the meters work and nothing
+            // backs up), but no audio is kept, saved or sent to live listeners.
+            sec_peak = sec_frames = 0;
+            sec_squares = 0;
+            continue;
+        }
+        // Loudness for the day's timeline: loudest sample and average over each second.
+        for (int i = 0; i < CAPTURE_FRAMES * AUDIO_CHANNELS; i++) {
+            int32_t a = block[i] < 0 ? -block[i] : block[i];
+            if (a > sec_peak) {
+                sec_peak = a;
+            }
+            sec_squares += (uint64_t)(a * a);
+        }
+        sec_frames += CAPTURE_FRAMES;
+        if (sec_frames >= AUDIO_RATE_HZ) {
+            unsigned head = s_level_head;
+            if ((head + 1) % LEVEL_QUEUE != s_level_tail) {
+                s_levels[head] = (level_t){
+                    .end_us = esp_timer_get_time(),
+                    .peak = level_code(sec_peak),
+                    .average = level_code(sqrt((double)sec_squares / (sec_frames * AUDIO_CHANNELS))),
+                };
+                s_level_head = (head + 1) % LEVEL_QUEUE;
+            }
+            sec_peak = sec_frames = 0;
+            sec_squares = 0;
+        }
         StreamBufferHandle_t sink = s_live_sink;
         if (sink) {
             static int16_t mono[CAPTURE_FRAMES];
@@ -418,7 +574,10 @@ static void capture_task(void *arg)
 static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsynced_name)
 {
     make_room();
-    *start_us = s_capture_start_us + (int64_t)(s_frames_written * 1000000 / AUDIO_RATE_HZ);
+    // The next sample to be written was captured this long ago: whatever is still
+    // waiting in the buffer. Working back from now, rather than counting samples
+    // from start-up, keeps names right even if audio was ever lost.
+    *start_us = esp_timer_get_time() - (int64_t)(ring_used() / AUDIO_BYTES_PER_FRAME) * 1000000 / AUDIO_RATE_HZ;
     bool dated = clock_is_synced() && dated_path(wall_time_of(*start_us), path, len);
     if (!dated) {
         mkdir(UNSYNCED_DIR, 0775);
@@ -436,14 +595,168 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     }
     uint8_t h[WAV_HEADER];
     wav_header(h, FILE_DATA_BYTES);
-    write(fd, h, sizeof(h));
-    journal_write(true, path, 0, dated ? wall_time_of(*start_us) : 0);
+    if (write(fd, h, sizeof(h)) != sizeof(h) || !journal_write(true, path, 0, dated ? wall_time_of(*start_us) : 0)) {
+        storage_failed("could not start a new recording");
+        close(fd);
+        unlink(path);
+        return -1;
+    }
     strlcpy(s_st.current_file, path, sizeof(s_st.current_file));
     s_st.current_bytes = 0;
     s_st.files_started++;
     ESP_LOGI(TAG, "recording to %s", path);
     *unsynced_name = !dated;                                  // needs a proper name once the time is known
     return fd;
+}
+
+// Write all of buf, coping with short writes and retrying a failed write a few
+// times. Returns how many bytes really went to the card.
+static uint32_t write_fully(int fd, const uint8_t *buf, uint32_t len)
+{
+    uint32_t done = 0;
+    for (int failures = 0; done < len && failures < 3;) {
+        ssize_t w = TEST_FAILS(s_fail_write) ? -1 : write(fd, buf + done, len - done);
+        if (w > 0) {
+            done += w;
+        } else {
+            failures++;
+            ESP_LOGW(TAG, "write returned %d (errno %d), attempt %d of 3", (int)w, errno, failures);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+    return done;
+}
+
+// ---- loudness file -------------------------------------------------------------
+
+static int s_levels_fd = -1;
+static char s_levels_day[16];
+
+// Save queued loudness values into the file for the day each second belongs to.
+static void save_levels(void)
+{
+    while (s_level_tail != s_level_head) {
+        level_t lv = s_levels[s_level_tail];
+        s_level_tail = (s_level_tail + 1) % LEVEL_QUEUE;
+        if (!clock_is_synced()) {
+            continue;                                         // time of day unknown: nothing to file it under
+        }
+        time_t t = wall_time_of(lv.end_us) - 1;               // the second that just ended
+        struct tm tm;
+        localtime_r(&t, &tm);
+        char day[16];
+        strftime(day, sizeof(day), "%Y-%m-%d", &tm);
+        if (strcmp(day, s_levels_day) != 0) {
+            if (s_levels_fd >= 0) {
+                close(s_levels_fd);
+            }
+            char path[96];
+            snprintf(path, sizeof(path), REC_DIR "/%s", day);
+            mkdir(path, 0775);
+            snprintf(path, sizeof(path), REC_DIR "/%s/" REC_LEVELS_FILE, day);
+            struct stat st;
+            bool fresh = stat(path, &st) != 0 || st.st_size != REC_LEVELS_BYTES;
+            s_levels_fd = open(path, O_RDWR | O_CREAT, 0664);
+            if (s_levels_fd >= 0 && fresh) {
+                // A whole day of "nothing recorded", so any second can be filled in later.
+                static const uint8_t zeros[4096];
+                for (int left = REC_LEVELS_BYTES; left > 0; left -= sizeof(zeros)) {
+                    write(s_levels_fd, zeros, left < (int)sizeof(zeros) ? left : (int)sizeof(zeros));
+                }
+            }
+            strlcpy(s_levels_day, day, sizeof(s_levels_day));
+        }
+        if (s_levels_fd >= 0) {
+            uint8_t pair[2] = { lv.peak, lv.average };
+            lseek(s_levels_fd, (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) * 2, SEEK_SET);
+            write(s_levels_fd, pair, sizeof(pair));
+        }
+    }
+}
+
+// ---- pause ---------------------------------------------------------------------
+
+static void pause_store(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("recorder", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_u8(nvs, "pause", s_pause_mode);
+        nvs_set_i64(nvs, "pause_end", s_pause_end);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
+// Work out whether recording should be paused right now, ending a timed pause when it is over.
+static void pause_update(void)
+{
+    bool paused = s_pause_mode == PAUSE_UNTIL_RESUMED;
+    if (s_pause_mode == PAUSE_TIMED) {
+        // After a power cut the time is unknown for a few seconds: stay paused until it is known.
+        paused = !clock_is_synced() || time(NULL) < s_pause_end;
+        if (!paused) {
+            s_pause_mode = PAUSE_OFF;
+            pause_store();
+            ESP_LOGW(TAG, "RESULT pause ended, recording again");
+        }
+    }
+    uint8_t reason = paused ? 1 : 0;
+    if (!paused && s_sched_on && clock_is_synced()) {
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        int minute = tm.tm_hour * 60 + tm.tm_min, a = s_sched_start, b = s_sched_end;
+        bool inside = a < b ? (minute >= a && minute < b) : (minute >= a || minute < b);
+        if (!inside) {
+            paused = true;
+            reason = 2;
+        }
+    }
+    s_paused = paused;
+    s_st.pause_reason = reason;
+    s_st.paused = paused;
+    s_st.pause_end = s_pause_mode == PAUSE_TIMED ? s_pause_end : 0;
+}
+
+esp_err_t recorder_set_schedule(bool on, int start_min, int end_min)
+{
+    if (start_min < 0 || start_min >= 1440 || end_min < 0 || end_min >= 1440 || start_min == end_min) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_sched_start = start_min;
+    s_sched_end = end_min;
+    s_sched_on = on;
+    nvs_handle_t nvs;
+    if (nvs_open("recorder", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_u8(nvs, "sched_on", on);
+        nvs_set_u16(nvs, "sched_start", start_min);
+        nvs_set_u16(nvs, "sched_end", end_min);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    ESP_LOGW(TAG, "RESULT recording hours %s (%02d:%02d to %02d:%02d)", on ? "on" : "off", start_min / 60, start_min % 60,
+             end_min / 60, end_min % 60);
+    return ESP_OK;
+}
+
+void recorder_get_schedule(bool *on, int *start_min, int *end_min)
+{
+    *on = s_sched_on;
+    *start_min = s_sched_start;
+    *end_min = s_sched_end;
+}
+
+esp_err_t recorder_pause(int minutes)
+{
+    if (minutes > 0 && !clock_is_synced()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_pause_end = minutes > 0 ? time(NULL) + (int64_t)minutes * 60 : 0;
+    s_pause_mode = minutes > 0 ? PAUSE_TIMED : minutes < 0 ? PAUSE_UNTIL_RESUMED : PAUSE_OFF;
+    pause_store();
+    ESP_LOGW(TAG, "RESULT %s", minutes > 0 ? "recording paused for a set time" : minutes < 0 ? "recording paused until resumed"
+                                                                                   : "recording resumed");
+    return ESP_OK;
 }
 
 static void writer_task(void *arg)
@@ -457,10 +770,35 @@ static void writer_task(void *arg)
 
     while (true) {
         rename_pending();
+        pause_update();
+        save_levels();
 
         uint32_t want = WRITE_CHUNK;
         if (fd >= 0 && FILE_DATA_BYTES - in_file < want) {
             want = FILE_DATA_BYTES - in_file;                 // last write of the file: exact sample count
+        }
+        if (s_paused && ring_used() < want) {
+            // Pausing: write out what is left, then close the file where it stands.
+            want = ring_used() - ring_used() % AUDIO_BYTES_PER_FRAME;
+            if (want == 0) {
+                if (fd >= 0) {
+                    fsync(fd);
+                    close(fd);
+                    fd = -1;
+                    finalize_partial(path, in_file);
+                    journal_write(false, path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
+                    if (unsynced_name && in_file >= AUDIO_BYTES_PER_FRAME && s_n_pending < MAX_PENDING) {
+                        strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
+                        s_pending[s_n_pending++].start_us = file_start_us;
+                    }
+                    s_st.current_file[0] = 0;
+                    if (s_levels_fd >= 0) {
+                        fsync(s_levels_fd);
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
         }
         if (ring_used() < want) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -479,24 +817,49 @@ static void writer_task(void *arg)
 
         ring_get(buf, want);
         int64_t a = esp_timer_get_time();
-        ssize_t w = write(fd, buf, want);
+        uint32_t done = write_fully(fd, buf, want);
         int64_t ms = (esp_timer_get_time() - a) / 1000;
         if (ms > s_st.max_write_ms) {
             s_st.max_write_ms = ms;
         }
-        if (w != (ssize_t)want) {
-            s_st.write_errors++;
-            ESP_LOGE(TAG, "write failed: errno %d", errno);
-        }
-        in_file += want;
-        s_frames_written += want / AUDIO_BYTES_PER_FRAME;
+        // Only audio that really reached the card is counted.
+        in_file += done;
+        s_frames_written += done / AUDIO_BYTES_PER_FRAME;
         s_st.current_bytes = in_file;
-        s_st.total_bytes += want;
+        s_st.total_bytes += done;
+
+        if (done != want) {
+            // The card refused the write even after retries. Close this file at the
+            // last good sample, count the audio that could not be saved, and start
+            // a fresh file once the card answers again.
+            storage_failed("card write failed");
+            s_st.unsaved_frames += (want - done) / AUDIO_BYTES_PER_FRAME;
+            close(fd);
+            fd = -1;
+            finalize_partial(path, in_file);
+            journal_write(false, path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
+            if (unsynced_name && in_file >= AUDIO_BYTES_PER_FRAME && s_n_pending < MAX_PENDING) {
+                strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
+                s_pending[s_n_pending++].start_us = file_start_us;
+            }
+            s_st.current_file[0] = 0;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
 
         bool full = in_file >= FILE_DATA_BYTES;
         if (full || a - last_sync >= SYNC_US) {
-            fsync(fd);
-            journal_write(!full, path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
+            // The journal may only claim audio that is safely on the card.
+            if (TEST_FAILS(s_fail_sync) || fsync(fd) != 0) {
+                storage_failed("could not save recording to card");
+            } else if (!journal_write(!full, path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0)) {
+                storage_failed("could not save the recovery journal");
+            } else {
+                s_st.storage_fault = false;                   // the card is working
+            }
+            if (s_levels_fd >= 0) {
+                fsync(s_levels_fd);
+            }
             last_sync = esp_timer_get_time();
         }
         if (full) {
@@ -524,6 +887,21 @@ esp_err_t recorder_start(void)
     if (nvs_open("recorder", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_get_u32(nvs, "boots", &s_boot_count);
         nvs_set_u32(nvs, "boots", ++s_boot_count);
+        uint8_t mode = PAUSE_OFF;
+        int64_t end = 0;
+        nvs_get_u8(nvs, "pause", &mode);
+        nvs_get_i64(nvs, "pause_end", &end);
+        s_pause_mode = mode;
+        s_pause_end = end;
+        uint8_t sched_on = 0;
+        uint16_t sched_start = s_sched_start, sched_end = s_sched_end;
+        nvs_get_u8(nvs, "sched_on", &sched_on);
+        nvs_get_u16(nvs, "sched_start", &sched_start);
+        nvs_get_u16(nvs, "sched_end", &sched_end);
+        s_sched_on = sched_on;
+        s_sched_start = sched_start;
+        s_sched_end = sched_end;
+        s_paused = s_st.paused = mode != PAUSE_OFF;           // settled properly once the writer task runs
         nvs_commit(nvs);
         nvs_close(nvs);
     }
