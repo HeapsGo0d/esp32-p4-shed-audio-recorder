@@ -12,6 +12,7 @@
 #include "net.h"
 #include "ota.h"
 #include "tls.h"
+#include "health.h"
 #include "esp_https_server.h"
 #include "recorder.h"
 #include "stress.h"
@@ -21,6 +22,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -256,8 +258,10 @@ static esp_err_t h_status(httpd_req_t *req)
         strftime(now, sizeof(now), "%Y-%m-%d %H:%M:%S %z", &tm);
     }
     const char *cur = r.current_file[0] ? r.current_file + strlen(REC_ROOT) + 1 : "";
-    char *out = malloc(1400);
-    snprintf(out, 1400,
+    health_t hl;
+    health_get(&hl);
+    char *out = malloc(1600);
+    snprintf(out, 1600,
         "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,\"paused\":%s,\"pause_reason\":%d,\"pause_end\":%lld,\"mic_fault\":%d,"
         "\"current_file\":\"%s\",\"current_file_s\":%.1f,\"captured_s\":%u,"
         "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
@@ -265,7 +269,8 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"buffer_used_kb\":%u,\"buffer_high_water_kb\":%u,\"buffer_size_kb\":%u,"
         "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
         "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
-        "\"build\":\"%s\",\"restart_reason\":\"%s\",\"free_heap_kb\":%u}",
+        "\"build\":\"%s\",\"restart_reason\":\"%s\",\"free_heap_kb\":%u,\"min_free_heap_kb\":%u,\"internal_free_kb\":%u,\"internal_min_kb\":%u,\"internal_block_kb\":%u,\"alloc_fails\":%u,"
+        "\"temp_c\":%.1f,\"temp_max_c\":%.1f,\"cpu\":[%d,%d]}",
         esp_timer_get_time() / 1000000, now, r.running && !r.paused ? "true" : "false",
         r.paused ? "true" : "false", r.pause_reason, (long long)r.pause_end, r.mic_fault,
         cur, r.current_bytes / (double)REC_BYTES_PER_SECOND, (unsigned)r.seconds_captured,
@@ -275,7 +280,8 @@ static esp_err_t h_status(httpd_req_t *req)
         (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
         (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
-        ota_build(), restart_reason(), (unsigned)(esp_get_free_heap_size() / 1024));
+        ota_build(), restart_reason(), hl.free_kb, hl.min_free_kb, hl.internal_free_kb, hl.internal_min_kb, hl.internal_block_kb, hl.alloc_fails,
+        hl.temp_c, hl.temp_max_c, hl.cpu_pct[0], hl.cpu_pct[1]);
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_sendstr(req, out);
     free(out);
@@ -650,15 +656,44 @@ static esp_err_t h_pause(httpd_req_t *req)
 
 // ---- recordings: download and playback --------------------------------------------
 
+// A download that cannot be finished: shut the connection, so the browser sees
+// a broken download instead of waiting forever for the rest. The web server then
+// notices the dead connection and tidies it up itself. (Asking the server to close
+// it by number is not safe from here: by the time it acts, that number can belong
+// to a newer connection, and closing that one mid-download crashed the recorder.)
+static void cut_connection(httpd_req_t *req)
+{
+    shutdown(httpd_req_to_sockfd(req), SHUT_RDWR);
+}
+
+// Working buffer for a download or clip. It lives in external memory: the chip's
+// internal memory is scarce and fragmented, and the card driver can read straight
+// into external memory when the buffer is aligned like this.
+static uint8_t *download_buffer(void)
+{
+    uint8_t *buf = heap_caps_aligned_alloc(64, SEND_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    return buf ? buf : heap_caps_aligned_alloc(64, SEND_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+}
+
+// Send a whole piece of a download. A send that times out because the network is
+// briefly stuck is retried for up to half a minute before giving up.
 static bool send_all(httpd_req_t *req, const char *buf, size_t len)
 {
+    int stuck = 0;
     while (len > 0) {
+        errno = 0;
         int n = httpd_send(req, buf, len);
-        if (n <= 0) {
+        if (n > 0) {
+            buf += n;
+            len -= n;
+            stuck = 0;
+        } else if (errno == EAGAIN && ++stuck < 6) {
+            ESP_LOGW(TAG, "download send stalled, retrying (%d)", stuck);
+        } else {
+            ESP_LOGW(TAG, "RESULT download send failed: %d (errno %d)", n, errno);
+            cut_connection(req);
             return false;
         }
-        buf += n;
-        len -= n;
     }
     return true;
 }
@@ -731,8 +766,13 @@ static void serve_recording(httpd_req_t *req)
     n += snprintf(hdr + n, sizeof(hdr) - n, "Cache-Control: private, max-age=%d\r\n\r\n", live ? 0 : 86400);
 
     int fd = open(path, O_RDONLY);
-    uint8_t *buf = heap_caps_aligned_alloc(64, SEND_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (fd < 0 || !buf || !send_all(req, hdr, n)) {
+    uint8_t *buf = download_buffer();
+    if (fd < 0 || !buf) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_sendstr(req, "the recorder is too busy to send that just now\n");
+        goto done;
+    }
+    if (!send_all(req, hdr, n)) {
         goto done;
     }
     // Read from a sector boundary so card reads stay aligned whatever the range asks for.
@@ -741,6 +781,8 @@ static void serve_recording(httpd_req_t *req)
     while (pos <= last) {
         ssize_t got = read(fd, buf, SEND_CHUNK);
         if (got <= 0) {
+            ESP_LOGW(TAG, "RESULT download cut short: card read failed (errno %d)", errno);
+            cut_connection(req);
             break;
         }
         if (live && pos < REC_WAV_HEADER) {
@@ -802,7 +844,7 @@ static void serve_clip(httpd_req_t *req)
     char dir[64];
     snprintf(dir, sizeof(dir), REC_ROOT "/%s", day);
     clip_file_t *files = calloc(MAX_CLIP_PARTS, sizeof(clip_file_t));
-    uint8_t *buf = heap_caps_aligned_alloc(64, SEND_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    uint8_t *buf = download_buffer();
     DIR *d = opendir(dir);
     int n = 0;
     struct dirent *f;
@@ -887,7 +929,7 @@ static void serve_clip(httpd_req_t *req)
     }
     if (!ok) {
         // The length was already promised, so the only honest way to fail is to drop the connection.
-        httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+        cut_connection(req);
     }
 done:
     free(files);
@@ -1347,6 +1389,10 @@ void web_start(void)
     ssl.httpd = cfg;
     ssl.httpd.ctrl_port = ctrl_port;                  // each server needs its own
     ssl.httpd.stack_size = 12288;
+    // A device that opens a connection and then says nothing holds up every other
+    // visitor until it times out, so keep that wait short. Firmware uploads ask for longer.
+    ssl.httpd.recv_wait_timeout = 5;
+    ssl.tls_handshake_timeout_ms = 5000;
     httpd_handle_t secure;
     if (tls_identity(&cert, &cert_len, &key, &key_len) == ESP_OK) {
         ssl.servercert = (const uint8_t *)cert;

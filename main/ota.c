@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
 #include "esp_log.h"
@@ -50,6 +51,9 @@ static esp_err_t h_update(httpd_req_t *req)
     if (!part || req->content_len < 64 * 1024 || req->content_len > part->size) {
         return fail(req, 0, "that does not look like a firmware file for this recorder");
     }
+    // An upload can pause for several seconds at the sending end; allow for that on this connection only.
+    struct timeval patient = { .tv_sec = 15 };
+    setsockopt(httpd_req_to_sockfd(req), SOL_SOCKET, SO_RCVTIMEO, &patient, sizeof(patient));
     char *buf = malloc(4096);
     esp_ota_handle_t h = 0;
     size_t done = 0, have = 0;

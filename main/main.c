@@ -14,6 +14,7 @@
 #include "recorder.h"
 #include "sdcard.h"
 #include "web.h"
+#include "health.h"
 
 static const char *TAG = "main";
 
@@ -51,5 +52,6 @@ void app_main(void)
             web_start();
         }
     }
+    health_start();
     ota_confirm_when_healthy(sd == ESP_OK);
 }

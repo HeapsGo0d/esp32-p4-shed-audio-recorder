@@ -431,6 +431,10 @@ async function drawMore() {
     ['Wi-Fi drops', `${s.wifi_drops} since start`],
     ['Recordings started', `${s.files_started} since start, ${s.files_deleted} old ones deleted`],
     ['Last start', `${s.restart_reason}, ${dur(s.uptime_s)} ago`],
+    ['Chip temperature', s.temp_c < -100 ? 'no reading' : `${s.temp_c.toFixed(0)} °C now, ${s.temp_max_c.toFixed(0)} °C highest since start (the chip runs warmer than the air around it)`],
+    ['Processor load', s.cpu[0] < 0 ? 'measuring' : `${s.cpu[0]}% and ${s.cpu[1]}% on its two cores`],
+    ['Memory free', `${(s.free_heap_kb / 1024).toFixed(1)} MB now, ${(s.min_free_heap_kb / 1024).toFixed(1)} MB at its lowest since start`],
+    ['Fast memory free', `${s.internal_free_kb} KB now, ${s.internal_min_kb} KB at its lowest since start (the network needs some of this to stay free)${s.alloc_fails ? `; ${s.alloc_fails} memory requests refused` : ''}`],
   ];
   $('moredl').innerHTML = rows.map(r => `<dt>${r[0]}</dt><dd>${r[1]}</dd>`).join('');
 }

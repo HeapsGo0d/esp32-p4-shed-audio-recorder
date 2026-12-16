@@ -48,3 +48,13 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_ESP_HTTPS_SERVER_ENABLE=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=16384
+
+# Per-task timing, for the processor load figure on the web page
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+# The chip has little fast internal memory (about 160 KB free at idle) and 32 MB external.
+# Network buffers and mid-sized allocations go to external memory so a large HTTPS
+# download cannot starve the Wi-Fi link of internal memory (it did: downloads froze).
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
