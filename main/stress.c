@@ -326,6 +326,38 @@ static esp_err_t h_cleanup(httpd_req_t *req)
     return httpd_resp_sendstr(req, msg);
 }
 
+#ifdef CONFIG_SHED_TEST_HOOKS
+// GET /dev/tasks: every task with where its stack lives, its priority, core and share of processor time.
+// Stack addresses: 0x4ff... is fast internal memory, 0x48... external memory, 0x5010... slow low-power memory.
+static esp_err_t h_tasks(httpd_req_t *req)
+{
+    if (!web_authed(req)) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "login required");
+    }
+    UBaseType_t n = uxTaskGetNumberOfTasks() + 4;
+    TaskStatus_t *t = malloc(n * sizeof(TaskStatus_t));
+    char *out = malloc(n * 96 + 64);
+    if (!t || !out) {
+        free(t);
+        free(out);
+        return httpd_resp_send_500(req);
+    }
+    uint32_t total = 0;
+    n = uxTaskGetSystemState(t, n, &total);
+    int len = 0;
+    for (UBaseType_t i = 0; i < n; i++) {
+        len += sprintf(out + len, "%-18.16s stack %p prio %2u free %5u time %5.1f%%\n", t[i].pcTaskName,
+                       t[i].pxStackBase, (unsigned)t[i].uxCurrentPriority,
+                       (unsigned)t[i].usStackHighWaterMark, total ? t[i].ulRunTimeCounter * 100.0 / total : 0.0);
+    }
+    httpd_resp_set_type(req, "text/plain");
+    esp_err_t err = httpd_resp_send(req, out, len);
+    free(t);
+    free(out);
+    return err;
+}
+#endif
+
 void stress_register(httpd_handle_t srv)
 {
     const httpd_uri_t uris[] = {
@@ -337,6 +369,7 @@ void stress_register(httpd_handle_t srv)
         { .uri = "/dev/offline", .method = HTTP_GET, .handler = h_offline },
 #ifdef CONFIG_SHED_TEST_HOOKS
         { .uri = "/dev/fail", .method = HTTP_GET, .handler = h_fail },
+        { .uri = "/dev/tasks", .method = HTTP_GET, .handler = h_tasks },
 #endif
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {

@@ -71,7 +71,7 @@ static void health_task(void *arg)
 void health_start(void)
 {
     heap_caps_register_failed_alloc_callback(alloc_failed);
-    xTaskCreatePinnedToCore(health_task, "health", 3072, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(health_task, "health", 4096, NULL, 2, NULL, 0);
 }
 
 void health_get(health_t *out)
