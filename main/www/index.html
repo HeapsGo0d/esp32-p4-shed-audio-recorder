@@ -212,7 +212,7 @@ details.more dd { margin: 0; }
       <div class="set">
         <h3>Setup hotspot</h3>
         <p>If the recorder can't reach your Wi-Fi for a minute it opens its own hotspot,
-          "<span id="hname"></span>". Join it with the password below and open http://192.168.4.1 to fix the Wi-Fi details. Recording carries on regardless.</p>
+          "<span id="hname"></span>". Join it with the password below and open https://192.168.4.1 to fix the Wi-Fi details. Recording carries on regardless.</p>
         <div class="row">
           <input id="hpass" type="text" autocomplete="off" autocapitalize="none" maxlength="15" aria-label="Hotspot password">
           <button id="hsave">Change password</button>
@@ -334,7 +334,7 @@ $('wsave').onclick = async () => {
       if (s.wifi_trial === 3) { say('wmsg', `Could not join "${ssid}". The recorder is back on the previous network.`, true); return; }
     } catch (e) { /* out of contact while it switches */ }
   }
-  say('wmsg', 'No word from the recorder. If it joined the new network, open http://sound.local from a device on that network.', true);
+  say('wmsg', 'No word from the recorder. If it joined the new network, open https://sound.local from a device on that network.', true);
 };
 
 $('hsave').onclick = async () => {
@@ -426,6 +426,7 @@ async function drawMore() {
     ['Next to be deleted', nd],
     ['Slowest card write', `${s.max_write_ms} ms since start (over 500 ms would suggest a tired card)`],
     ['Buffer peak', `${(s.buffer_high_water_kb / s.buffer_size_kb * 100).toFixed(0)}% of ${(s.buffer_size_kb / 1024).toFixed(0)} MB (audio is lost only at 100%)`],
+    ['Last saved to card', s.sync_age_s < 0 ? 'nothing yet since start' : `${s.sync_age_s} s ago (normally under 10 s while recording)`],
     ['Card errors', `${s.write_errors} since start`],
     ['Wi-Fi drops', `${s.wifi_drops} since start`],
     ['Recordings started', `${s.files_started} since start, ${s.files_deleted} old ones deleted`],
@@ -436,9 +437,10 @@ async function drawMore() {
 $('more').addEventListener('toggle', () => { if ($('more').open) { nextDelete = null; drawMore(); } });
 
 $('markbtn').onclick = async () => {
+  const pressed = Date.now();
   const note = prompt('Mark this moment. Add a note if you like (the recording will be protected):', '');
   if (note === null) return;
-  try { await api('/api/mark', { method: 'POST', body: note.slice(0, 90) }); $('pausemsg').textContent = ''; await refreshDays(); }
+  try { await api('/api/mark?ago=' + Math.round((Date.now() - pressed) / 1000), { method: 'POST', body: note.slice(0, 90) }); $('pausemsg').textContent = ''; await refreshDays(); }
   catch (e) { $('pausemsg').textContent = e.message; }
 };
 
@@ -501,7 +503,7 @@ async function refreshStatus() {
   if ($('more').open) drawMore();
   $('hotbanner').hidden = !s.hotspot;
   $('faultbanner').hidden = !s.storage_fault;
-  $('ctlinfo').textContent = (s.ip ? `Address ${s.ip} (also http://sound.local)` : 'Not connected to Wi-Fi') +
+  $('ctlinfo').textContent = (s.ip ? `Address ${s.ip} (also https://sound.local)` : 'Not connected to Wi-Fi') +
     `. Firmware built ${s.build}. Last start: ${s.restart_reason}, ${dur(s.uptime_s)} ago.`;
   $('build').textContent = s.build;
   return s;
@@ -742,7 +744,7 @@ $('livebtn').onclick = () => {
   liveCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
   liveCtx.resume();
   liveAt = 0;
-  liveWs = new WebSocket(`ws://${location.host}/live`);
+  liveWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/live`);
   liveWs.binaryType = 'arraybuffer';
   $('livebtn').textContent = 'Stop listening'; $('livebtn').className = 'sel';
   $('livemsg').textContent = 'connecting…';

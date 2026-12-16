@@ -1,11 +1,18 @@
-"""Check the live-audio WebSocket: python3 tools/ws_test.py <ip> <session id>"""
-import array, base64, math, os, socket, struct, sys, time
+"""Check the live-audio WebSocket: python3 tools/ws_test.py <ip> <session id> [tls]"""
+import array, base64, math, os, socket, ssl, struct, sys, time
 
 ip, sid = sys.argv[1], sys.argv[2]
+tls = len(sys.argv) > 3 and sys.argv[3] == "tls"
 
 
 def connect(cookie):
-    s = socket.create_connection((ip, 80), timeout=5)
+    s = socket.create_connection((ip, 443 if tls else 80), timeout=5)
+    if tls:
+        # The recorder's certificate is self-signed; this test only checks that audio flows.
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s)
     key = base64.b64encode(os.urandom(16)).decode()
     s.sendall((f"GET /live HTTP/1.1\r\nHost: {ip}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
@@ -27,7 +34,7 @@ s = connect(None)
 try:
     first = s.recv(1024)
     print("no cookie:", "refused" if b"101" not in first else "ACCEPTED (wrong)")
-except (socket.timeout, ConnectionError) as e:
+except (socket.timeout, ConnectionError, ssl.SSLError) as e:
     print("no cookie:", type(e).__name__)
 s.close()
 

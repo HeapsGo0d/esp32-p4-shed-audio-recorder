@@ -22,6 +22,7 @@ typedef struct {
     uint32_t write_errors;           // card writes, saves or deletions that failed
     bool storage_fault;              // the most recent card operation failed; cleared by the next success
     uint32_t max_write_ms;           // slowest single card write since boot
+    int64_t last_sync_us;            // when audio was last confirmed safe on the card (time since boot), 0 = never
     size_t ring_used, ring_high_water, ring_size;
     int16_t level_peak[2], level_rms[2];   // sound level per channel over roughly the last second (16-bit scale)
     uint32_t card_total_mb, card_free_mb;
@@ -45,6 +46,8 @@ esp_err_t recorder_pause(int minutes);
 esp_err_t recorder_set_schedule(bool on, int start_min, int end_min);
 void recorder_get_schedule(bool *on, int *start_min, int *end_min);
 // The recording retention will delete next ("" if none can be deleted).
+// True if the recording has a keep-marker, or if the card could not say (fail safe).
+bool recorder_is_protected(const char *wav_path);
 void recorder_oldest(char *out, size_t len);
 // Remove a day folder's leftovers once it holds no recordings.
 void recorder_tidy_day(const char *day_dir);

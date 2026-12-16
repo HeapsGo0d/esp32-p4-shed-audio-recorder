@@ -11,6 +11,8 @@
 #include "audio_src.h"
 #include "net.h"
 #include "ota.h"
+#include "tls.h"
+#include "esp_https_server.h"
 #include "recorder.h"
 #include "stress.h"
 
@@ -18,6 +20,7 @@
 #include <math.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -129,10 +132,19 @@ static esp_err_t start_session(httpd_req_t *req)
     }
     s_auth.next = (s_auth.next + 1) % MAX_SESSIONS;
     auth_save();
-    char cookie[96];
-    snprintf(cookie, sizeof(cookie), "sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000", tok);
+    char cookie[112];
+    snprintf(cookie, sizeof(cookie), "sid=%s; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=31536000", tok);
     httpd_resp_set_hdr(req, "Set-Cookie", cookie);
     return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// Put a keep-marker beside a recording. False if the card refused.
+static bool protect_file(const char *wav_path)
+{
+    char keep[640];
+    snprintf(keep, sizeof(keep), "%s.keep", wav_path);
+    int fd = open(keep, O_WRONLY | O_CREAT, 0664);
+    return fd >= 0 && close(fd) == 0;
 }
 
 static int read_body(httpd_req_t *req, char *buf, size_t len)
@@ -206,6 +218,20 @@ static esp_err_t h_session(httpd_req_t *req)
     return httpd_resp_sendstr(req, out);
 }
 
+// GET /cert: the recorder's HTTPS certificate, for telling a phone or PC to trust it.
+// It is public by nature (every visitor is shown it), so no sign-in is needed.
+static esp_err_t h_cert(httpd_req_t *req)
+{
+    const char *cert, *key;
+    size_t cert_len, key_len;
+    if (tls_identity(&cert, &cert_len, &key, &key_len) != ESP_OK) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/x-x509-ca-cert");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"sound-recorder.crt\"");
+    return httpd_resp_send(req, cert, cert_len - 1);
+}
+
 static esp_err_t h_index(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -235,7 +261,7 @@ static esp_err_t h_status(httpd_req_t *req)
         "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,\"paused\":%s,\"pause_reason\":%d,\"pause_end\":%lld,\"mic_fault\":%d,"
         "\"current_file\":\"%s\",\"current_file_s\":%.1f,\"captured_s\":%u,"
         "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
-        "\"overrun_frames\":%u,\"write_errors\":%u,\"storage_fault\":%s,\"max_write_ms\":%u,"
+        "\"overrun_frames\":%u,\"write_errors\":%u,\"storage_fault\":%s,\"max_write_ms\":%u,\"sync_age_s\":%d,"
         "\"buffer_used_kb\":%u,\"buffer_high_water_kb\":%u,\"buffer_size_kb\":%u,"
         "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
         "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
@@ -245,7 +271,7 @@ static esp_err_t h_status(httpd_req_t *req)
         cur, r.current_bytes / (double)REC_BYTES_PER_SECOND, (unsigned)r.seconds_captured,
         r.total_bytes / 1048576.0, (unsigned)r.files_started, (unsigned)r.files_completed, (unsigned)r.files_deleted,
         (unsigned)(r.overrun_frames + r.unsaved_frames), (unsigned)r.write_errors, r.storage_fault ? "true" : "false",
-        (unsigned)r.max_write_ms,
+        (unsigned)r.max_write_ms, r.last_sync_us ? (int)((esp_timer_get_time() - r.last_sync_us) / 1000000) : -1,
         (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
         (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
@@ -458,22 +484,19 @@ static esp_err_t h_rec_post(httpd_req_t *req)
         return httpd_resp_send_404(req);
     }
     if (httpd_query_key_value(q, "protect", v, sizeof(v)) == ESP_OK) {
-        if (v[0] == '1') {
-            int fd = open(keep, O_WRONLY | O_CREAT, 0664);
-            if (fd >= 0) {
-                close(fd);
-            }
-        } else {
-            unlink(keep);
+        if (v[0] == '1' ? !protect_file(path) : (unlink(keep) != 0 && errno != ENOENT)) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card refused the change");
         }
     } else if (httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
         if (strcmp(path, r.current_file) == 0) {
             return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "that file is being recorded");
         }
-        if (stat(keep, &st) == 0) {
+        if (recorder_is_protected(path)) {
             return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "unprotect it first");
         }
-        unlink(path);
+        if (unlink(path) != 0) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card refused to delete it");
+        }
         *strrchr(path, '/') = 0;
         recorder_tidy_day(path);
     } else {
@@ -528,16 +551,14 @@ static esp_err_t h_bulk(httpd_req_t *req)
         if (stat(path, &st) != 0) {
             skipped++;
         } else if (act == 'p') {
-            int fd = open(keep, O_WRONLY | O_CREAT, 0664);
-            if (fd >= 0) {
-                close(fd);
-            }
-            done += fd >= 0;
-            skipped += fd < 0;
+            bool ok = protect_file(path);
+            done += ok;
+            skipped += !ok;
         } else if (act == 'u') {
-            unlink(keep);
-            done++;
-        } else if (strcmp(path, r.current_file) == 0 || stat(keep, &st) == 0 || unlink(path) != 0) {
+            bool ok = unlink(keep) == 0 || errno == ENOENT;
+            done += ok;
+            skipped += !ok;
+        } else if (strcmp(path, r.current_file) == 0 || recorder_is_protected(path) || unlink(path) != 0) {
             skipped++;
         } else {
             done++;
@@ -896,7 +917,7 @@ static esp_err_t h_rec_get(httpd_req_t *req)
     }
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK ||
-        xTaskCreatePinnedToCore(download_task, "download", 6144, copy, 5, NULL, 0) != pdPASS) {
+        xTaskCreatePinnedToCore(download_task, "download", 10240, copy, 5, NULL, 0) != pdPASS) {
         if (copy) {
             httpd_req_async_handler_complete(copy);
         }
@@ -1032,22 +1053,13 @@ static esp_err_t h_wifi_post(httpd_req_t *req)
 
 #define MARKS_PATH REC_ROOT "/marks.txt"
 
-static void protect_file(const char *wav_path)
-{
-    char keep[200];
-    snprintf(keep, sizeof(keep), "%s.keep", wav_path);
-    int fd = open(keep, O_WRONLY | O_CREAT, 0664);
-    if (fd >= 0) {
-        close(fd);
-    }
-}
 
 // POST /api/mark with an optional note as the body: remember this moment and protect its recording.
 // POST /api/mark?delete=<seconds since 1970>: forget a mark (the recording stays protected).
 static esp_err_t h_mark(httpd_req_t *req)
 {
     REQUIRE_AUTH(req);
-    char q[40], v[16], note[100] = "";
+    char q[40] = "", v[16], note[100] = "";
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
         httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
         long long target = atoll(v);
@@ -1083,17 +1095,17 @@ static esp_err_t h_mark(httpd_req_t *req)
             }
         }
     }
-    FILE *f = fopen(MARKS_PATH, "a");
-    if (!f) {
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "could not save the mark");
-    }
-    fprintf(f, "%lld\t%s\n", (long long)time(NULL), note);
-    fclose(f);
+    // The page says how long ago the button was pressed, so time spent typing the note does not move the mark.
+    int ago = httpd_query_key_value(q, "ago", v, sizeof(v)) == ESP_OK ? atoi(v) : 0;
+    ago = ago < 0 ? 0 : ago > 900 ? 900 : ago;
 
-    // Protect the recording in progress. If it has only just started, whatever
+    // Protect first: a mark must never claim a recording is safe when it is not.
+    // If the recording had only just started when the button was pressed, whatever
     // prompted the mark is probably in the one before it, so protect that too.
-    protect_file(r.current_file);
-    if (r.current_bytes < 60 * REC_BYTES_PER_SECOND) {
+    if (!protect_file(r.current_file)) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card refused to protect the recording; mark not saved");
+    }
+    if (r.current_bytes < (uint64_t)(60 + ago) * REC_BYTES_PER_SECOND) {
         char dir[96], prev[64] = "";
         strlcpy(dir, r.current_file, sizeof(dir));
         char *slash = strrchr(dir, '/');
@@ -1111,8 +1123,18 @@ static esp_err_t h_mark(httpd_req_t *req)
         if (prev[0]) {
             char path[200];
             snprintf(path, sizeof(path), "%s/%s", dir, prev);
-            protect_file(path);
+            if (!protect_file(path)) {
+                return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card refused to protect the recording; mark not saved");
+            }
         }
+    }
+    FILE *f = fopen(MARKS_PATH, "a");
+    bool saved = f && fprintf(f, "%lld\t%s\n", (long long)time(NULL) - ago, note) > 0;
+    if (f && fclose(f) != 0) {
+        saved = false;
+    }
+    if (!saved) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the recording is protected but the mark could not be saved");
     }
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -1270,6 +1292,25 @@ bool web_take_format_request(void)
 
 bool web_authed(httpd_req_t *req) { return authed(req); }
 
+static void register_all(httpd_handle_t srv);
+
+// Plain HTTP only points visitors at the HTTPS address, so the password and
+// recordings never cross the network unencrypted.
+static esp_err_t h_to_https(httpd_req_t *req)
+{
+    char host[64] = NET_HOSTNAME ".local", to[640];
+    httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
+    char *port = strrchr(host, ':');
+    if (port && !strchr(port, ']')) {
+        *port = 0;
+    }
+    snprintf(to, sizeof(to), "https://%s%.500s", host, req->uri);
+    httpd_resp_set_status(req, req->method == HTTP_GET ? "301 Moved Permanently" : "308 Permanent Redirect");
+    httpd_resp_set_hdr(req, "Location", to);
+    httpd_resp_set_hdr(req, "Connection", "close");
+    return httpd_resp_send(req, NULL, 0);
+}
+
 void web_start(void)
 {
     auth_load();
@@ -1277,17 +1318,55 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 40;
+    cfg.max_uri_handlers = 44;
     cfg.recv_wait_timeout = 15;                       // firmware uploads pause while flash is erased
-    cfg.max_open_sockets = 10;
     cfg.lru_purge_enable = true;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
+    cfg.max_open_sockets = 4;
     httpd_handle_t srv;
-    if (httpd_start(&srv, &cfg) != ESP_OK) {
+    if (httpd_start(&srv, &cfg) == ESP_OK) {
+        // The certificate stays reachable over HTTP so a new device can be told to trust it.
+        const httpd_uri_t plain[] = {
+            { .uri = "/cert", .method = HTTP_GET, .handler = h_cert },
+            { .uri = "/*", .method = HTTP_GET, .handler = h_to_https },
+            { .uri = "/*", .method = HTTP_POST, .handler = h_to_https },
+        };
+        for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+            httpd_register_uri_handler(srv, &plain[i]);
+        }
+    } else {
         ESP_LOGE(TAG, "http server failed to start");
-        return;
     }
+    cfg.max_open_sockets = 10;
+
+    // The same pages over HTTPS, with the recorder's own certificate.
+    const char *cert, *key;
+    size_t cert_len, key_len;
+    httpd_ssl_config_t ssl = HTTPD_SSL_CONFIG_DEFAULT();
+    uint16_t ctrl_port = ssl.httpd.ctrl_port;
+    ssl.httpd = cfg;
+    ssl.httpd.ctrl_port = ctrl_port;                  // each server needs its own
+    ssl.httpd.stack_size = 12288;
+    httpd_handle_t secure;
+    if (tls_identity(&cert, &cert_len, &key, &key_len) == ESP_OK) {
+        ssl.servercert = (const uint8_t *)cert;
+        ssl.servercert_len = cert_len;
+        ssl.prvtkey_pem = (const uint8_t *)key;
+        ssl.prvtkey_len = key_len;
+        if (httpd_ssl_start(&secure, &ssl) == ESP_OK) {
+            register_all(secure);
+            ESP_LOGI(TAG, "RESULT https ready on port 443");
+        } else {
+            ESP_LOGE(TAG, "https server failed to start");
+        }
+    }
+    ESP_LOGI(TAG, "web interface ready (%s)", s_auth.has_password ? "password set" : "waiting for first-time setup");
+}
+
+static void register_all(httpd_handle_t srv)
+{
     const httpd_uri_t uris[] = {
+        { .uri = "/cert", .method = HTTP_GET, .handler = h_cert },
         { .uri = "/", .method = HTTP_GET, .handler = h_index },
         { .uri = "/api/session", .method = HTTP_GET, .handler = h_session },
         { .uri = "/api/setup", .method = HTTP_POST, .handler = h_setup },
@@ -1321,5 +1400,4 @@ void web_start(void)
     live_register(srv);
     ota_register(srv);
     stress_register(srv);
-    ESP_LOGI(TAG, "web interface ready (%s)", s_auth.has_password ? "password set" : "waiting for first-time setup");
 }

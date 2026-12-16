@@ -2,7 +2,7 @@
 
 A standalone recorder for a shed: it records continuously to a microSD card and serves a password-protected web page on the local network for listening, downloading and settings. No cloud, no app.
 
-**Status (16 December 2026):** work in progress. Recording, the web page, live listening and firmware updates over Wi-Fi all work on the bench, with the two external microphones recording in stereo. It has passed an overnight soak and a real power-cut test. HTTPS and the speech-enhancement experiments are still to come.
+**Status (16 December 2026):** work in progress. Recording, the web page, live listening and firmware updates over Wi-Fi all work on the bench, with the two external microphones recording in stereo. It has passed an overnight soak and a real power-cut test. The speech-enhancement experiments are still to come.
 
 ## Hardware
 
@@ -16,13 +16,13 @@ A standalone recorder for a shed: it records continuously to a microSD card and 
 - **Survives power loss:** an interrupted file is repaired on the next start, normally losing about the last five seconds.
 - **Survives a misbehaving card:** failed writes are retried, the file is closed at the last good sample, and the page shows a card warning. Old recordings are never deleted on an unreliable free-space reading.
 - **Manages space:** deletes the oldest unprotected recordings when the card fills.
-- **Web page** at `http://sound.local`: status, play or download any recording (seeking works, including on iPhone), jump to a time of day, download a clip between two times, protect or delete files one at a time or in bulk, and listen live.
+- **Web page** at `https://sound.local`: status, play or download any recording (seeking works, including on iPhone), jump to a time of day, download a clip between two times, protect or delete files one at a time or in bulk, and listen live.
 - **Loudness timeline:** a strip for each day showing when it was quiet and when something happened; tap it to play from that time.
 - **Pause and marks:** pause for a set time or until resumed (survives a restart), and mark a moment with a note, which protects that recording.
 - **Recording hours:** optionally record only between two times each day.
 - **Sound level meters:** one per microphone, with a warning if one mic goes silent or much quieter than the other.
 - **Controller settings:** choose the microphones and their gain, change Wi-Fi network, restart, and update firmware from the browser. A new firmware is kept only if it starts recording; otherwise the previous one returns.
-- **Setup hotspot:** if the recorder can't reach Wi-Fi for a minute it opens "Sound Recorder Setup" (page at `http://192.168.4.1`) so the Wi-Fi details can be fixed from a phone.
+- **Setup hotspot:** if the recorder can't reach Wi-Fi for a minute it opens "Sound Recorder Setup" (page at `https://192.168.4.1`) so the Wi-Fi details can be fixed from a phone.
 
 ## Building
 
@@ -35,7 +35,7 @@ Needs ESP-IDF v5.5 (developed on v5.5.6).
    ```
 2. Build: `tools/build.sh`
 3. Flash over USB: `tools/flash.sh`. The scripts assume building in WSL and flashing through Windows `esptool.exe` on COM10; on other setups use `idf.py flash`.
-4. Open `http://sound.local` and choose a password on the first visit.
+4. Open `https://sound.local` and choose a password on the first visit.
 
 Later updates can go over Wi-Fi: on the web page, Controller > Firmware update, and choose `build/shed_recorder.bin`.
 
@@ -56,6 +56,6 @@ The on-board ESP32-C6 must run ESP-Hosted firmware matching the host (3.1.0). `c
 
 ## Know before you record
 
-The page is served over plain HTTP for now, so use it only on a network you trust.
+The page is served over HTTPS with a certificate the recorder makes for itself on first start (the private key never leaves the board). Browsers warn about it until the device is told to trust it: download it from `http://sound.local/cert`, install it, and on an iPhone also switch on full trust under Settings > General > About > Certificate Trust Settings. Plain HTTP only redirects to HTTPS. The certificate covers `sound.local` and the setup hotspot address, not the board's IP address.
 
 Recording other people's private conversations can be an offence even on your own property (in South Australia, the Surveillance Devices Act 2016). Check the law where you live, and aim the microphones accordingly.

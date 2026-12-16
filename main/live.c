@@ -12,9 +12,9 @@ static const char *TAG = "live";
 #define MAX_LISTENERS 2
 #define FRAME_BYTES   (4800 * sizeof(int16_t))     // 100 ms at 48 kHz mono
 
-static httpd_handle_t s_srv;
 static StreamBufferHandle_t s_audio;
 static int s_fds[MAX_LISTENERS] = { -1, -1 };
+static httpd_handle_t s_servers[MAX_LISTENERS];          // which server (http or https) each listener is on
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static int listeners(void)
@@ -52,8 +52,8 @@ static void live_task(void *arg)
         httpd_ws_frame_t f = { .type = HTTPD_WS_TYPE_BINARY, .payload = frame, .len = FRAME_BYTES };
         for (int i = 0; i < MAX_LISTENERS; i++) {
             int fd = s_fds[i];
-            if (fd >= 0 && (httpd_ws_get_fd_info(s_srv, fd) != HTTPD_WS_CLIENT_WEBSOCKET ||
-                            httpd_ws_send_data(s_srv, fd, &f) != ESP_OK)) {
+            if (fd >= 0 && (httpd_ws_get_fd_info(s_servers[i], fd) != HTTPD_WS_CLIENT_WEBSOCKET ||
+                            httpd_ws_send_data(s_servers[i], fd, &f) != ESP_OK)) {
                 drop(i);
             }
         }
@@ -82,6 +82,7 @@ static esp_err_t on_post_handshake(httpd_req_t *req)
     portENTER_CRITICAL(&s_lock);
     for (int i = 0; i < MAX_LISTENERS && slot < 0; i++) {
         if (s_fds[i] < 0) {
+            s_servers[i] = req->handle;
             s_fds[i] = fd;
             slot = i;
         }
@@ -97,9 +98,10 @@ static esp_err_t on_post_handshake(httpd_req_t *req)
 
 void live_register(httpd_handle_t srv)
 {
-    s_srv = srv;
-    s_audio = xStreamBufferCreate(FRAME_BYTES * 5, 1);
-    xTaskCreatePinnedToCore(live_task, "live", 4096, NULL, 6, NULL, 0);
+    if (!s_audio) {                                    // once, however many servers register
+        s_audio = xStreamBufferCreate(FRAME_BYTES * 5, 1);
+        xTaskCreatePinnedToCore(live_task, "live", 8192, NULL, 6, NULL, 0);
+    }
     const httpd_uri_t uri = {
         .uri = "/live", .method = HTTP_GET, .handler = h_live, .is_websocket = true,
         .ws_pre_handshake_cb = on_pre_handshake, .ws_post_handshake_cb = on_post_handshake,

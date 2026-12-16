@@ -215,28 +215,40 @@ static bool journal_read(journal_t *out)
 }
 
 // Cut a file down to the audio it really holds and make its header agree.
-static void finalize_partial(const char *path, uint32_t data_bytes)
+// False if the card refused any step, in which case the file may still be full
+// length with a header that claims too much.
+static bool finalize_partial(const char *path, uint32_t data_bytes)
 {
     data_bytes -= data_bytes % AUDIO_BYTES_PER_FRAME;
     if (data_bytes == 0) {
-        unlink(path);
+        if (unlink(path) != 0 && errno != ENOENT) {
+            ESP_LOGE(TAG, "could not remove empty file %s: errno %d", path, errno);
+            return false;
+        }
         ESP_LOGW(TAG, "removed empty file %s", path);
-        return;
+        return true;
     }
     if (truncate(path, WAV_HEADER + data_bytes) != 0) {
         ESP_LOGE(TAG, "truncate %s failed: errno %d", path, errno);
-        return;
+        return false;
     }
     int fd = open(path, O_WRONLY);
-    if (fd >= 0) {
-        uint8_t h[WAV_HEADER];
-        wav_header(h, data_bytes);
-        write(fd, h, sizeof(h));
-        fsync(fd);
-        close(fd);
+    if (fd < 0) {
+        ESP_LOGE(TAG, "could not open %s to fix its header: errno %d", path, errno);
+        return false;
+    }
+    uint8_t h[WAV_HEADER];
+    wav_header(h, data_bytes);
+    bool ok = write(fd, h, sizeof(h)) == sizeof(h);
+    ok = fsync(fd) == 0 && ok;
+    ok = close(fd) == 0 && ok;
+    if (!ok) {
+        ESP_LOGE(TAG, "could not fix the header of %s: errno %d", path, errno);
+        return false;
     }
     ESP_LOGW(TAG, "RESULT repaired %s: kept %.1f s of audio", path,
              (double)data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
+    return true;
 }
 
 // ---- naming -----------------------------------------------------------------
@@ -307,7 +319,21 @@ static void recover(void)
     }
     struct stat st;
     if (stat(j.path, &st) == 0) {
-        finalize_partial(j.path, j.data_bytes);
+        // The journal is about to be reused by the next recording, so this is the
+        // one chance to repair the interrupted file: try hard before giving up.
+        bool repaired = false;
+        for (int attempt = 0; attempt < 3 && !repaired; attempt++) {
+            if (attempt) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            repaired = finalize_partial(j.path, j.data_bytes);
+        }
+        if (!repaired) {
+            storage_failed("could not repair the recording interrupted by the last power cut");
+            // Leave a note so the damaged file can be found: its real length is in the log line below.
+            ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
+                     j.path, (unsigned)j.data_bytes, WAV_HEADER);
+        }
         char to[96] = "";
         bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
         if (stat(j.path, &st) == 0 && unsynced) {
@@ -324,12 +350,20 @@ static void recover(void)
 
 // ---- retention --------------------------------------------------------------
 
-static bool is_protected(const char *wav_path)
+// A recording counts as unprotected only when the card says clearly that its
+// keep-marker is absent. If the card cannot answer, it is left alone.
+bool recorder_is_protected(const char *wav_path)
 {
-    char keep[112];
+    char keep[640];
     struct stat st;
     snprintf(keep, sizeof(keep), "%s.keep", wav_path);
-    return stat(keep, &st) == 0;
+    if (stat(keep, &st) == 0) {
+        return true;
+    }
+    if (errno != ENOENT) {
+        storage_failed("could not check whether a recording is protected; it was left alone");
+    }
+    return errno != ENOENT;
 }
 
 static bool is_pending(const char *path)
@@ -350,9 +384,10 @@ static int find_oldest(char *out, size_t len)
     char best_dir[32] = "", best_rank[32] = "", best_file[64] = "";
     bool have_best = false;
     int count = 0;
+    out[0] = 0;
     DIR *root = opendir(REC_DIR);
     if (!root) {
-        return 0;
+        return -1;                                            // the card could not be read
     }
     struct dirent *d;
     while ((d = readdir(root)) != NULL) {
@@ -365,7 +400,8 @@ static int find_oldest(char *out, size_t len)
         const char *rank = unsynced ? "" : d->d_name;        // "" sorts before any date
         DIR *sub = opendir(dir);
         if (!sub) {
-            continue;
+            closedir(root);
+            return -1;                                        // an unreadable day might hold the oldest file
         }
         struct dirent *f;
         while ((f = readdir(sub)) != NULL) {
@@ -376,7 +412,7 @@ static int find_oldest(char *out, size_t len)
             count++;
             char path[600];
             snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
-            if (strcmp(path, s_st.current_file) == 0 || is_pending(path) || is_protected(path)) {
+            if (strcmp(path, s_st.current_file) == 0 || is_pending(path) || recorder_is_protected(path)) {
                 continue;
             }
             int c = have_best ? strcmp(rank, best_rank) : -1;
@@ -443,6 +479,10 @@ static void make_room(void)
         s_st.card_free_mb = free_bytes >> 20;
         char oldest[128];
         int count = find_oldest(oldest, sizeof(oldest));
+        if (count < 0) {
+            storage_failed("could not list the recordings; nothing deleted");
+            return;
+        }
         bool over_limit = CONFIG_SHED_TEST_MAX_FILES > 0 && count >= CONFIG_SHED_TEST_MAX_FILES;
         if (free_bytes >= need && !over_limit) {
             return;
@@ -856,6 +896,7 @@ static void writer_task(void *arg)
                 storage_failed("could not save the recovery journal");
             } else {
                 s_st.storage_fault = false;                   // the card is working
+                s_st.last_sync_us = esp_timer_get_time();
             }
             if (s_levels_fd >= 0) {
                 fsync(s_levels_fd);

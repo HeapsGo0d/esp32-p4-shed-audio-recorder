@@ -238,6 +238,7 @@ esp_err_t net_start(void)
         mdns_hostname_set(NET_HOSTNAME);
         mdns_instance_name_set("Shed sound recorder");
         mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+        mdns_service_add(NULL, "_https", "_tcp", 443, NULL, 0);
     }
     xTaskCreate(supervisor_task, "net_super", 4096, NULL, 4, NULL);
     return ESP_OK;
