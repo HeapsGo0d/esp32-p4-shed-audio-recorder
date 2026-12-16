@@ -139,7 +139,8 @@ details.more dd { margin: 0; }
         <div class="meter" role="img" aria-label="Right sound level"><i id="levelbar1"></i><u id="levelpeak1"></u></div>
       </div>
     </div>
-    <div style="margin-top:12px"><button id="livebtn">Listen live</button> <span id="livemsg" style="color:var(--muted)"></span></div>
+    <div style="margin-top:12px"><button id="livebtn">Listen live</button> <span id="livemsg" style="color:var(--muted)"></span>
+      <p style="color:var(--muted);font-size:14px;margin:6px 0 0">Live listening plays one microphone only (the left one, or the on-board one). Recordings keep both.</p></div>
 
     <h2>Recordings</h2>
     <div class="days" id="days"></div>
@@ -229,6 +230,18 @@ details.more dd { margin: 0; }
         </div>
         <div class="meter" id="fwmeter" hidden><i id="fwbar"></i></div>
         <div class="msg" id="fwmsg"></div>
+      </div>
+
+      <div class="set">
+        <h3>Password</h3>
+        <p>Changing it signs out every other device.</p>
+        <div class="row">
+          <input id="pwold" type="password" placeholder="Current password" autocomplete="current-password" maxlength="79">
+          <input id="pwnew" type="password" placeholder="New password (8 or more)" autocomplete="new-password" maxlength="79">
+          <input id="pwnew2" type="password" placeholder="New password again" autocomplete="new-password" maxlength="79">
+          <button id="pwsave">Change password</button>
+        </div>
+        <div class="msg" id="pwmsg"></div>
       </div>
 
       <div class="set">
@@ -385,6 +398,17 @@ $('fwsend').onclick = () => {
   x.send(f);
 };
 
+$('pwsave').onclick = async () => {
+  const old = $('pwold').value, fresh = $('pwnew').value;
+  if (fresh !== $('pwnew2').value) return say('pwmsg', 'The two new passwords do not match.', true);
+  if (fresh.length < 8 || fresh.length > 79) return say('pwmsg', 'The new password must be 8 to 79 characters.', true);
+  if (old.includes('\n') || fresh.includes('\n')) return say('pwmsg', 'Passwords cannot contain line breaks.', true);
+  try {
+    await api('/api/password', { method: 'POST', body: old + '\n' + fresh });
+    $('pwold').value = $('pwnew').value = $('pwnew2').value = '';
+    say('pwmsg', 'Password changed.');
+  } catch (e) { say('pwmsg', e.message, true); }
+};
 $('logout').onclick = async () => { await api('/api/logout', { method: 'POST' }); location.reload(); };
 
 const clock = name => `${name.slice(9, 11)}:${name.slice(11, 13)}:${name.slice(13, 15)}`;
@@ -392,6 +416,7 @@ const startOf = name => +name.slice(9, 11) * 3600 + +name.slice(11, 13) * 60 + +
 const secsOf = v => { const p = v.split(':').map(Number); return v ? p[0] * 3600 + p[1] * 60 + (p[2] || 0) : NaN; };
 const hm = s => { const m = Math.round(s / 60); return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}m`; };
 const hhmmss = t => [t / 3600, t / 60 % 60, t % 60].map(v => String(Math.floor(v)).padStart(2, '0')).join(':');
+const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const dur = s => s >= 60 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`;
 
 const signalWord = r => !r ? 'not known' : r >= -60 ? 'strong' : r >= -70 ? 'good' : r >= -80 ? 'fair' : 'weak';
@@ -427,7 +452,8 @@ async function drawMore() {
     ['Slowest card write', `${s.max_write_ms} ms since start (over 500 ms would suggest a tired card)`],
     ['Buffer peak', `${(s.buffer_high_water_kb / s.buffer_size_kb * 100).toFixed(0)}% of ${(s.buffer_size_kb / 1024).toFixed(0)} MB (audio is lost only at 100%)`],
     ['Last saved to card', s.sync_age_s < 0 ? 'nothing yet since start' : `${s.sync_age_s} s ago (normally under 10 s while recording)`],
-    ['Card errors', `${s.write_errors} since start`],
+    ['Card errors', `${s.write_errors} since start` + (s.last_fault ? `; latest ${dur(s.last_fault_age_s)} ago: ${esc(s.last_fault)}` : '')],
+    ['Audio lost', `${(s.lost_buffer_frames / 48000).toFixed(1)} s because the card could not keep up, ${(s.lost_card_frames / 48000).toFixed(1)} s because the card refused a write`],
     ['Wi-Fi drops', `${s.wifi_drops} since start`],
     ['Recordings started', `${s.files_started} since start, ${s.files_deleted} old ones deleted`],
     ['Last start', `${s.restart_reason}, ${dur(s.uptime_s)} ago`],

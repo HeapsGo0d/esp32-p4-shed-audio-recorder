@@ -12,4 +12,6 @@ typedef struct {
 } health_t;
 
 void health_start(void);
+// If the last restart was the recording watchdog's doing, a sentence saying so; otherwise NULL.
+const char *health_restart_note(void);
 void health_get(health_t *out);

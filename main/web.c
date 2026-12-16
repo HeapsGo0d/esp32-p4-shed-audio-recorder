@@ -146,8 +146,14 @@ static bool protect_file(const char *wav_path)
     char keep[640];
     snprintf(keep, sizeof(keep), "%s.keep", wav_path);
     int fd = open(keep, O_WRONLY | O_CREAT, 0664);
-    return fd >= 0 && close(fd) == 0;
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = fsync(fd) == 0;                              // as durable as the audio it protects
+    return close(fd) == 0 && ok;
 }
+
+static void json_str(char *out, size_t len, const char *in);
 
 static int read_body(httpd_req_t *req, char *buf, size_t len)
 {
@@ -200,6 +206,41 @@ static esp_err_t h_login(httpd_req_t *req)
         return deny(req);
     }
     return start_session(req);
+}
+
+// POST /api/password with two lines: the current password, then the new one.
+// Signs out every other device; this one gets a fresh session.
+static esp_err_t h_password(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char body[170];
+    uint8_t h[32];
+    if (read_body(req, body, sizeof(body)) < 1) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    char *fresh = strchr(body, '\n');
+    if (!fresh) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
+    }
+    *fresh++ = 0;
+    hash_password(body, s_auth.salt, h);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) {
+        diff |= h[i] ^ s_auth.hash[i];
+    }
+    if (diff) {
+        vTaskDelay(pdMS_TO_TICKS(1500));                      // slow down guessing
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "the current password is not right");
+    }
+    size_t len = strlen(fresh);
+    if (len < 8 || len > 79) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "the new password must be 8 to 79 characters");
+    }
+    esp_fill_random(s_auth.salt, sizeof(s_auth.salt));
+    hash_password(fresh, s_auth.salt, s_auth.hash);
+    memset(s_auth.sessions, 0, sizeof(s_auth.sessions));
+    ESP_LOGW(TAG, "web password changed");
+    return start_session(req);                                // saves the new password and session together
 }
 
 static esp_err_t h_logout(httpd_req_t *req)
@@ -260,8 +301,13 @@ static esp_err_t h_status(httpd_req_t *req)
     const char *cur = r.current_file[0] ? r.current_file + strlen(REC_ROOT) + 1 : "";
     health_t hl;
     health_get(&hl);
-    char *out = malloc(1600);
-    snprintf(out, 1600,
+    char fault[160];
+    json_str(fault, sizeof(fault), r.last_fault);
+    char *out = malloc(1900);
+    if (!out) {
+        return httpd_resp_send_500(req);
+    }
+    snprintf(out, 1900,
         "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,\"paused\":%s,\"pause_reason\":%d,\"pause_end\":%lld,\"mic_fault\":%d,"
         "\"current_file\":\"%s\",\"current_file_s\":%.1f,\"captured_s\":%u,"
         "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
@@ -270,6 +316,7 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
         "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
         "\"build\":\"%s\",\"restart_reason\":\"%s\",\"free_heap_kb\":%u,\"min_free_heap_kb\":%u,\"internal_free_kb\":%u,\"internal_min_kb\":%u,\"internal_block_kb\":%u,\"alloc_fails\":%u,"
+        "\"lost_buffer_frames\":%u,\"lost_card_frames\":%u,\"last_fault\":\"%s\",\"last_fault_age_s\":%d,"
         "\"temp_c\":%.1f,\"temp_max_c\":%.1f,\"cpu\":[%d,%d]}",
         esp_timer_get_time() / 1000000, now, r.running && !r.paused ? "true" : "false",
         r.paused ? "true" : "false", r.pause_reason, (long long)r.pause_end, r.mic_fault,
@@ -281,6 +328,8 @@ static esp_err_t h_status(httpd_req_t *req)
         (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
         ota_build(), restart_reason(), hl.free_kb, hl.min_free_kb, hl.internal_free_kb, hl.internal_min_kb, hl.internal_block_kb, hl.alloc_fails,
+        (unsigned)r.overrun_frames, (unsigned)r.unsaved_frames, fault,
+        r.last_fault[0] ? (int)((esp_timer_get_time() - r.last_fault_us) / 1000000) : -1,
         hl.temp_c, hl.temp_max_c, hl.cpu_pct[0], hl.cpu_pct[1]);
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_sendstr(req, out);
@@ -291,6 +340,9 @@ static esp_err_t h_status(httpd_req_t *req)
 // Why the recorder last started, in plain words.
 static const char *restart_reason(void)
 {
+    if (health_restart_note()) {
+        return health_restart_note();
+    }
     switch (esp_reset_reason()) {
     case ESP_RST_POWERON:  return "power was connected";
     case ESP_RST_SW:       return "restart requested";
@@ -1036,12 +1088,12 @@ static void json_str(char *out, size_t len, const char *in)
 static esp_err_t h_wifi_get(httpd_req_t *req)
 {
     REQUIRE_AUTH(req);
-    char q[16], esc[80], item[256];
+    char q[16], esc[80], esc_pw[140], item[340];
     bool scan = httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "scan=1");
     httpd_resp_set_type(req, "application/json");
     json_str(esc, sizeof(esc), net_ssid());
     snprintf(item, sizeof(item), "{\"ssid\":\"%s\",\"hotspot_name\":\"" NET_HOTSPOT_NAME "\",\"hotspot_password\":\"%s\",\"networks\":[",
-             esc, net_hotspot_password());
+             esc, (json_str(esc_pw, sizeof(esc_pw), net_hotspot_password()), esc_pw));
     httpd_resp_sendstr_chunk(req, item);
     if (scan) {
         net_ap_t *aps = calloc(16, sizeof(net_ap_t));
@@ -1096,6 +1148,15 @@ static esp_err_t h_wifi_post(httpd_req_t *req)
 #define MARKS_PATH REC_ROOT "/marks.txt"
 
 
+// A power cut while a mark was being removed can leave only the rewritten list; put it in place.
+static void marks_recover(void)
+{
+    struct stat st;
+    if (stat(MARKS_PATH, &st) != 0 && errno == ENOENT && stat(MARKS_PATH ".new", &st) == 0) {
+        rename(MARKS_PATH ".new", MARKS_PATH);
+    }
+}
+
 // POST /api/mark with an optional note as the body: remember this moment and protect its recording.
 // POST /api/mark?delete=<seconds since 1970>: forget a mark (the recording stays protected).
 static esp_err_t h_mark(httpd_req_t *req)
@@ -1105,20 +1166,32 @@ static esp_err_t h_mark(httpd_req_t *req)
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
         httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
         long long target = atoll(v);
+        marks_recover();
         FILE *in = fopen(MARKS_PATH, "r"), *out = fopen(MARKS_PATH ".new", "w");
         char line[160];
-        while (in && out && fgets(line, sizeof(line), in)) {
+        bool ok = in && out;
+        while (ok && fgets(line, sizeof(line), in)) {
             if (atoll(line) != target) {
-                fputs(line, out);
+                ok = fputs(line, out) >= 0;
             }
         }
         if (in) {
             fclose(in);
         }
         if (out) {
-            fclose(out);
+            ok = fflush(out) == 0 && fsync(fileno(out)) == 0 && ok;
+            ok = fclose(out) == 0 && ok;
+        }
+        // The new list is complete and on the card before the old one goes. If power
+        // fails between the two steps below, marks_recover() finishes the job.
+        if (ok) {
             unlink(MARKS_PATH);
-            rename(MARKS_PATH ".new", MARKS_PATH);
+            ok = rename(MARKS_PATH ".new", MARKS_PATH) == 0;
+        } else {
+            unlink(MARKS_PATH ".new");
+        }
+        if (!ok) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card refused the change; the mark is still there");
         }
         return httpd_resp_sendstr(req, "{\"ok\":true}");
     }
@@ -1131,6 +1204,10 @@ static esp_err_t h_mark(httpd_req_t *req)
     if (req->content_len > 0) {
         int n = httpd_req_recv(req, note, req->content_len < sizeof(note) - 1 ? req->content_len : sizeof(note) - 1);
         note[n > 0 ? n : 0] = 0;
+        char spill[64];
+        for (int left = req->content_len - (n > 0 ? n : 0), got = 1; left > 0 && got > 0; left -= got) {
+            got = httpd_req_recv(req, spill, left < (int)sizeof(spill) ? left : sizeof(spill));
+        }
         for (char *c = note; *c; c++) {
             if ((unsigned char)*c < 0x20) {
                 *c = ' ';                               // keep each mark on one line
@@ -1170,8 +1247,10 @@ static esp_err_t h_mark(httpd_req_t *req)
             }
         }
     }
+    marks_recover();
     FILE *f = fopen(MARKS_PATH, "a");
     bool saved = f && fprintf(f, "%lld\t%s\n", (long long)time(NULL) - ago, note) > 0;
+    saved = saved && fflush(f) == 0 && fsync(fileno(f)) == 0;
     if (f && fclose(f) != 0) {
         saved = false;
     }
@@ -1360,7 +1439,7 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 44;
+    cfg.max_uri_handlers = 48;
     cfg.recv_wait_timeout = 15;                       // firmware uploads pause while flash is erased
     cfg.lru_purge_enable = true;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
@@ -1413,6 +1492,7 @@ static void register_all(httpd_handle_t srv)
 {
     const httpd_uri_t uris[] = {
         { .uri = "/cert", .method = HTTP_GET, .handler = h_cert },
+        { .uri = "/api/password", .method = HTTP_POST, .handler = h_password },
         { .uri = "/", .method = HTTP_GET, .handler = h_index },
         { .uri = "/api/session", .method = HTTP_GET, .handler = h_session },
         { .uri = "/api/setup", .method = HTTP_POST, .handler = h_setup },

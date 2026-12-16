@@ -14,8 +14,5 @@ if [ -f wifi.local ]; then
     defaults="$defaults;sdkconfig.wifi"
 fi
 for opt in "$@"; do [ -f "sdkconfig.$opt" ] && defaults="$defaults;sdkconfig.$opt"; done
-if false; then
-    defaults="$defaults;sdkconfig.c6update"
-fi
 rm -f sdkconfig
 idf.py -DSDKCONFIG_DEFAULTS="$defaults" build

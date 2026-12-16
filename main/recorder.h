@@ -22,6 +22,8 @@ typedef struct {
     uint32_t write_errors;           // card writes, saves or deletions that failed
     bool storage_fault;              // the most recent card operation failed; cleared by the next success
     uint32_t max_write_ms;           // slowest single card write since boot
+    char last_fault[72];             // what the most recent card problem was, "" if none since start
+    int64_t last_fault_us;           // when (time since boot)
     int64_t last_sync_us;            // when audio was last confirmed safe on the card (time since boot), 0 = never
     size_t ring_used, ring_high_water, ring_size;
     int16_t level_peak[2], level_rms[2];   // sound level per channel over roughly the last second (16-bit scale)

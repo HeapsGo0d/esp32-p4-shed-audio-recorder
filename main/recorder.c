@@ -43,7 +43,7 @@ static const char *TAG = "recorder";
 #define CAPTURE_FRAMES 960                    // 20 ms
 #define SYNC_US        (5 * 1000 * 1000)
 #define FILE_DATA_BYTES ((uint32_t)CONFIG_SHED_FILE_SECONDS * AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME)
-#define MAX_PENDING    32
+#define MAX_PENDING    128                 // undated files remembered for naming: 32 hours without a clock
 
 // ---- ring buffer (single producer, single consumer) -------------------------
 
@@ -115,11 +115,11 @@ static volatile unsigned s_level_head, s_level_tail;
 // ---- deliberate failures, for testing only ---------------------------------------------
 
 #ifdef CONFIG_SHED_TEST_HOOKS
-static volatile int s_fail_write, s_fail_info, s_fail_unlink, s_fail_sync;
+static volatile int s_fail_write, s_fail_info, s_fail_unlink, s_fail_sync, s_fail_rename;
 
 void recorder_test_fail(char kind, int count)
 {
-    *(kind == 'w' ? &s_fail_write : kind == 'i' ? &s_fail_info : kind == 'u' ? &s_fail_unlink : &s_fail_sync) = count;
+    *(kind == 'w' ? &s_fail_write : kind == 'i' ? &s_fail_info : kind == 'u' ? &s_fail_unlink : kind == 'r' ? &s_fail_rename : &s_fail_sync) = count;
 }
 #define TEST_FAILS(counter) ((counter) > 0 && (counter)-- > 0 && (errno = EIO))
 #else
@@ -196,6 +196,8 @@ static void storage_failed(const char *what)
 {
     s_st.write_errors++;
     s_st.storage_fault = true;
+    strlcpy(s_st.last_fault, what, sizeof(s_st.last_fault));
+    s_st.last_fault_us = esp_timer_get_time();
     ESP_LOGE(TAG, "RESULT storage fault: %s (errno %d)", what, errno);
 }
 
@@ -278,7 +280,7 @@ static bool dated_path(time_t t, char *out, size_t len)
 // Rename a recording, taking its "protected" marker with it.
 static int rename_recording(const char *from, const char *to)
 {
-    if (rename(from, to) != 0) {
+    if (TEST_FAILS(s_fail_rename) || rename(from, to) != 0) {
         return -1;
     }
     char keep_from[112], keep_to[112];
@@ -291,18 +293,26 @@ static int rename_recording(const char *from, const char *to)
 // Give files recorded before the clock was known their proper names.
 static void rename_pending(void)
 {
-    if (!clock_is_synced()) {
+    static int64_t retry_after_us;
+    if (!clock_is_synced() || s_n_pending == 0 || esp_timer_get_time() < retry_after_us) {
         return;
     }
+    int kept = 0;
     for (int i = 0; i < s_n_pending; i++) {
         char to[96];
+        struct stat st;
         if (dated_path(wall_time_of(s_pending[i].start_us), to, sizeof(to)) && rename_recording(s_pending[i].path, to) == 0) {
             ESP_LOGI(TAG, "renamed %s -> %s", s_pending[i].path, to);
+        } else if (stat(s_pending[i].path, &st) != 0 && errno == ENOENT) {
+            ESP_LOGW(TAG, "%s is gone, nothing to rename", s_pending[i].path);
         } else {
-            ESP_LOGW(TAG, "left %s in place", s_pending[i].path);
+            // This list is the only record of when the file started, so keep it and try again later.
+            ESP_LOGW(TAG, "could not rename %s yet, will try again", s_pending[i].path);
+            s_pending[kept++] = s_pending[i];
         }
     }
-    s_n_pending = 0;
+    s_n_pending = kept;
+    retry_after_us = kept ? esp_timer_get_time() + 60 * 1000000LL : 0;
 }
 
 // After a power cut: cut the interrupted file to length and, if the time it
@@ -333,6 +343,7 @@ static void recover(void)
             // Leave a note so the damaged file can be found: its real length is in the log line below.
             ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
                      j.path, (unsigned)j.data_bytes, WAV_HEADER);
+            snprintf(s_st.last_fault, sizeof(s_st.last_fault), "not repaired after a power cut: %.38s", j.path + strlen(REC_DIR) + 1);
         }
         char to[96] = "";
         bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
@@ -488,7 +499,7 @@ static void make_room(void)
             return;
         }
         if (!oldest[0]) {
-            ESP_LOGE(TAG, "card is full and nothing can be deleted");
+            storage_failed("the card is full of protected recordings; nothing can be deleted to make room");
             return;
         }
         if (TEST_FAILS(s_fail_unlink) || unlink(oldest) != 0) {

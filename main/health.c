@@ -1,6 +1,9 @@
 #include "health.h"
+#include "recorder.h"
 
 #include "driver/temperature_sensor.h"
+#include <stdio.h>
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -11,6 +14,25 @@
 static const char *TAG = "health";
 
 #define SAMPLE_MS 5000
+
+// Recording watchdog. If the recorder should be saving audio and nothing reaches the
+// card, a restart often cures it (it remounts the card and restarts the microphones).
+// If it does not, restarting every few minutes for ever would only make the web page
+// hard to reach, so each failed attempt waits longer: 3 min, 5 min, 15 min, then
+// every 6 hours. Ten minutes of recording that is being saved wipes the slate.
+static const int STUCK_RESTART_S[] = { 180, 300, 900, 6 * 3600 };
+#define STUCK_STEPS     (sizeof(STUCK_RESTART_S) / sizeof(STUCK_RESTART_S[0]))
+#define HEALTHY_RESET_S 600
+#define WATCH_MAGIC     0x57444F47u
+
+// Kept through a software restart (not a power cut), so the next boot knows why it happened.
+static RTC_NOINIT_ATTR struct {
+    uint32_t magic;
+    uint32_t attempts;           // watchdog restarts in a row without a healthy spell between
+    uint32_t stuck_s;            // how long nothing had been saved when it last acted
+    uint32_t fired;              // 1 if the restart that led to this boot was the watchdog's
+} s_watch;
+static char s_restart_note[96];
 
 static health_t s_h = { .temp_c = -273, .temp_max_c = -273, .cpu_pct = { -1, -1 } };
 
@@ -35,6 +57,7 @@ static void health_task(void *arg)
     }
     uint32_t idle_before[2] = { 0 };
     unsigned fails_logged = 0;
+    int64_t progress_us = 0, seen_sync_us = 0, healthy_since_us = 0;
     int64_t t_before = 0;
     for (;;) {
         float c;
@@ -56,6 +79,37 @@ static void health_task(void *arg)
             idle_before[core] = idle;
         }
         t_before = t;
+
+        recorder_status_t r;
+        recorder_get_status(&r);
+        bool expected = r.running && !r.paused;           // paused, outside its hours, or no card: nothing to watch
+        if (!expected || !progress_us) {
+            progress_us = t;
+            seen_sync_us = r.last_sync_us;
+            healthy_since_us = 0;
+        } else if (r.last_sync_us != seen_sync_us) {
+            progress_us = t;
+            seen_sync_us = r.last_sync_us;
+            healthy_since_us = healthy_since_us ? healthy_since_us : t;
+            if (s_watch.attempts && t - healthy_since_us > HEALTHY_RESET_S * 1000000LL) {
+                ESP_LOGW(TAG, "RESULT recording has been saving normally for %d s; watchdog count cleared", HEALTHY_RESET_S);
+                s_watch.attempts = 0;
+            }
+        } else {
+            healthy_since_us = 0;
+            unsigned step = s_watch.attempts < STUCK_STEPS ? s_watch.attempts : STUCK_STEPS - 1;
+            int stuck_s = (int)((t - progress_us) / 1000000);
+            if (stuck_s > STUCK_RESTART_S[step]) {
+                ESP_LOGE(TAG, "RESULT nothing saved to the card for %d s while recording: restarting (attempt %u)",
+                         stuck_s, (unsigned)s_watch.attempts + 1);
+                s_watch.magic = WATCH_MAGIC;
+                s_watch.attempts++;
+                s_watch.stuck_s = stuck_s;
+                s_watch.fired = 1;
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_restart();
+            }
+        }
         if (s_alloc_fails != fails_logged) {
             fails_logged = s_alloc_fails;
             ESP_LOGW(TAG, "RESULT memory request refused (%u so far): last was %u bytes, caps 0x%x; internal free %u",
@@ -68,8 +122,27 @@ static void health_task(void *arg)
     }
 }
 
+const char *health_restart_note(void)
+{
+    return s_restart_note[0] ? s_restart_note : NULL;
+}
+
 void health_start(void)
 {
+    // What the watchdog left behind is only meaningful straight after its own restart.
+    if (esp_reset_reason() != ESP_RST_SW || s_watch.magic != WATCH_MAGIC) {
+        s_watch.magic = WATCH_MAGIC;
+        s_watch.attempts = 0;
+        s_watch.fired = 0;
+    }
+    if (s_watch.fired) {
+        snprintf(s_restart_note, sizeof(s_restart_note), "recording watchdog (nothing saved to the card for %u s; attempt %u)",
+                 (unsigned)s_watch.stuck_s, (unsigned)s_watch.attempts);
+        ESP_LOGW(TAG, "RESULT last restart: %s", s_restart_note);
+    } else {
+        s_watch.attempts = 0;                             // an ordinary requested restart starts afresh
+    }
+    s_watch.fired = 0;
     heap_caps_register_failed_alloc_callback(alloc_failed);
     xTaskCreatePinnedToCore(health_task, "health", 4096, NULL, 2, NULL, 0);
 }

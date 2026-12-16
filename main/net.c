@@ -138,7 +138,7 @@ static void hotspot(bool on)
             esp_wifi_set_mode(WIFI_MODE_STA);
             return;
         }
-        ESP_LOGW(TAG, "RESULT setup hotspot open: \"%s\", page at http://192.168.4.1", NET_HOTSPOT_NAME);
+        ESP_LOGW(TAG, "RESULT setup hotspot open: \"%s\", page at https://192.168.4.1", NET_HOTSPOT_NAME);
     } else {
         esp_wifi_set_mode(WIFI_MODE_STA);
         ESP_LOGI(TAG, "setup hotspot closed");
@@ -229,6 +229,12 @@ esp_err_t net_start(void)
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "sta mode");
     apply_creds();
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
+    // The recorder is mains powered, so the radio has no reason to doze between
+    // packets. Dozing made the page slow to answer and downloads slower.
+    wifi_ps_type_t ps_before = WIFI_PS_NONE;
+    esp_wifi_get_ps(&ps_before);
+    esp_err_t ps = esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "RESULT wifi power saving was mode %d, switched off: %s", (int)ps_before, esp_err_to_name(ps));
     if (!s_creds.ssid[0]) {
         ESP_LOGW(TAG, "no wifi network configured yet");
     }

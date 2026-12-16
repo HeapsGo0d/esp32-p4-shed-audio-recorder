@@ -17,6 +17,8 @@
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
 
+#ifdef CONFIG_SHED_TEST_HOOKS
+
 static const char *TAG = "stress";
 
 #define TEST_DIR   SD_MOUNT_POINT "/shedtest"
@@ -85,8 +87,8 @@ static esp_err_t h_fail(httpd_req_t *req)
         httpd_query_key_value(q, "kind", kind, sizeof(kind));
         httpd_query_key_value(q, "count", count, sizeof(count));
     }
-    if (!kind[0] || !strchr("wius", kind[0])) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "kind is w, i, u or s");
+    if (!kind[0] || !strchr("wiusr", kind[0])) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "kind is w, i, u, s or r");
     }
     recorder_test_fail(kind[0], atoi(count));
     return httpd_resp_sendstr(req, "armed\n");
@@ -336,7 +338,8 @@ static esp_err_t h_tasks(httpd_req_t *req)
     }
     UBaseType_t n = uxTaskGetNumberOfTasks() + 4;
     TaskStatus_t *t = malloc(n * sizeof(TaskStatus_t));
-    char *out = malloc(n * 96 + 64);
+    size_t cap = n * 96 + 64;
+    char *out = malloc(cap);
     if (!t || !out) {
         free(t);
         free(out);
@@ -345,8 +348,8 @@ static esp_err_t h_tasks(httpd_req_t *req)
     uint32_t total = 0;
     n = uxTaskGetSystemState(t, n, &total);
     int len = 0;
-    for (UBaseType_t i = 0; i < n; i++) {
-        len += sprintf(out + len, "%-18.16s stack %p prio %2u free %5u time %5.1f%%\n", t[i].pcTaskName,
+    for (UBaseType_t i = 0; i < n && len < (int)cap - 96; i++) {
+        len += snprintf(out + len, cap - len, "%-18.16s stack %p prio %2u free %5u time %5.1f%%\n", t[i].pcTaskName,
                        t[i].pxStackBase, (unsigned)t[i].uxCurrentPriority,
                        (unsigned)t[i].usStackHighWaterMark, total ? t[i].ulRunTimeCounter * 100.0 / total : 0.0);
     }
@@ -358,8 +361,13 @@ static esp_err_t h_tasks(httpd_req_t *req)
 }
 #endif
 
+#endif // CONFIG_SHED_TEST_HOOKS
+
+// Developer endpoints (/dev/...) can drop Wi-Fi and write test data to the card,
+// so they exist only in test builds.
 void stress_register(httpd_handle_t srv)
 {
+#ifdef CONFIG_SHED_TEST_HOOKS
     const httpd_uri_t uris[] = {
         { .uri = "/dev/stress/start", .method = HTTP_GET, .handler = h_start },
         { .uri = "/dev/stress/result", .method = HTTP_GET, .handler = h_result },
@@ -367,12 +375,11 @@ void stress_register(httpd_handle_t srv)
         { .uri = "/dev/stress/file", .method = HTTP_GET, .handler = h_file },
         { .uri = "/dev/stress/cleanup", .method = HTTP_GET, .handler = h_cleanup },
         { .uri = "/dev/offline", .method = HTTP_GET, .handler = h_offline },
-#ifdef CONFIG_SHED_TEST_HOOKS
         { .uri = "/dev/fail", .method = HTTP_GET, .handler = h_fail },
         { .uri = "/dev/tasks", .method = HTTP_GET, .handler = h_tasks },
-#endif
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(srv, &uris[i]);
     }
+#endif
 }

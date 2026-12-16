@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -107,10 +108,38 @@ static esp_err_t h_update(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+// Whether the card mounted the last time confirmed firmware started.
+static bool card_worked_before(void)
+{
+    nvs_handle_t nvs;
+    uint8_t worked = 0;
+    if (nvs_open("ota", NVS_READONLY, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, "card_ok", &worked);
+        nvs_close(nvs);
+    }
+    return worked;
+}
+
+static void remember_card(bool mounted)
+{
+    nvs_handle_t nvs;
+    if (card_worked_before() != mounted && nvs_open("ota", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_u8(nvs, "card_ok", mounted);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
 static void confirm_task(void *arg)
 {
     bool card_mounted = (bool)(uintptr_t)arg;
     vTaskDelay(pdMS_TO_TICKS(20000));
+    // The card worked under the old firmware and does not under this one: the
+    // new firmware is the likeliest cause, and going back is the only cure.
+    if (!card_mounted && card_worked_before()) {
+        ESP_LOGE(TAG, "RESULT new firmware cannot use the card: going back to the previous one");
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
     recorder_status_t r;
     recorder_get_status(&r);
     // Healthy means: still running after 20 s, and recording if there is a card to
@@ -121,6 +150,7 @@ static void confirm_task(void *arg)
     }
     ESP_LOGI(TAG, "RESULT firmware confirmed good");
     esp_ota_mark_app_valid_cancel_rollback();
+    remember_card(card_mounted);
     vTaskDelete(NULL);
 }
 
@@ -131,6 +161,8 @@ void ota_confirm_when_healthy(bool card_mounted)
         state == ESP_OTA_IMG_PENDING_VERIFY) {
         ESP_LOGW(TAG, "new firmware on trial for 20 s");
         xTaskCreate(confirm_task, "ota_confirm", 4096, (void *)(uintptr_t)card_mounted, 3, NULL);
+    } else {
+        remember_card(card_mounted);
     }
 }
 

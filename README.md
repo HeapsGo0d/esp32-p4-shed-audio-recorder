@@ -34,12 +34,28 @@ Needs ESP-IDF v5.5 (developed on v5.5.6).
    PASSWORD=your password
    ```
 2. Build: `tools/build.sh`
+   - `tools/build.sh testauth` adds developer endpoints and a fixed test login from a local, uncommitted `sdkconfig.testauth`. Never leave that build on a recorder in use.
+   - **Do not use `tools/build.sh test` on a card with recordings you want:** it keeps only the five newest files and deletes the rest.
 3. Flash over USB: `tools/flash.sh`. The scripts assume building in WSL and flashing through Windows `esptool.exe` on COM10; on other setups use `idf.py flash`.
 4. Open `https://sound.local` and choose a password on the first visit.
 
 Later updates can go over Wi-Fi: on the web page, Controller > Firmware update, and choose `build/shed_recorder.bin`.
 
 The on-board ESP32-C6 must run ESP-Hosted firmware matching the host (3.1.0). `c6_firmware/` builds it, and `tools/build.sh c6update` makes a host build that installs it over the internal link.
+
+## Not yet tested
+
+These behaviours are written but have not been exercised on the hardware:
+
+- Retrying the rename of an undated recording after a failed attempt (needs a real power cut with a rename failure injected).
+- Rolling back a firmware update that can no longer mount the card (needs the card removed during an update).
+- A successful password change from the page (refusals are tested).
+- Marks and protection markers surviving a power cut at the moment they are written.
+- The recording watchdog clearing its count after ten healthy minutes, and its 15-minute and 6-hour steps (the 3 and 5 minute steps are tested).
+- Retention on a full card, including a card full of protected recordings.
+- A download that stalls, retries for 30 seconds and then gives up.
+
+The time zone is fixed to Adelaide (`ACST-9:30ACDT`, in `main/clock.c`); change it there for anywhere else.
 
 ## Layout
 
