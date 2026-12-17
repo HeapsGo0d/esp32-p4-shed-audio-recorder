@@ -587,7 +587,8 @@ async function refreshDays() {
 async function refreshFiles() {
   const box = $('files');
   if (!day) { box.textContent = 'No recordings yet.'; return; }
-  const files = (await api('/api/list?day=' + day)).sort((a, b) => b.name.localeCompare(a.name));
+  const asked = day, files = (await api('/api/list?day=' + asked)).sort((a, b) => b.name.localeCompare(a.name));
+  if (asked !== day) return;                                 // another day was chosen meanwhile
   const dated = day !== 'unsynced';
   $('tools').style.display = dated ? '' : 'none';
   $('tlcard').style.display = dated ? '' : 'none';
@@ -666,11 +667,19 @@ let tlData = null, dayMarks = [];
 function speechSummary() {
   if (!day || day === 'unsynced') return;
   // Stretches of speech: runs of 10-second slots with speech, joined across gaps of up to 30 seconds.
+  // Marks outlive their recordings (removed by hand, or by the card filling), so a
+  // stretch only counts where a recording still holds it: otherwise Next speech and
+  // Speech only would stop at audio that is no longer there.
+  let covered = null;
+  if (dayFiles.length) {
+    covered = new Uint8Array(8640);
+    for (const f of dayFiles) for (let i = Math.max(0, Math.floor(f.start / 10)); i * 10 < f.start + f.seconds && i < 8640; i++) covered[i] = 1;
+  }
   speechRuns = [];
   let heardSlots = 0;
   if (speechData) for (let i = 0, last = -99; i < speechData.length; i++) {
     if (speechData[i]) heardSlots++;
-    if (!isSpeech(speechData[i])) continue;
+    if (!isSpeech(speechData[i]) || (covered && !covered[i])) continue;
     if (i - last <= 4 && speechRuns.length) speechRuns[speechRuns.length - 1].end = (i + 1) * 10;
     else speechRuns.push({ start: i * 10, end: (i + 1) * 10 });
     last = i;
@@ -697,13 +706,16 @@ function speechSummary() {
 
 async function refreshTimeline() {
   if (!day || day === 'unsynced') { tlData = speechData = tlDay = null; dayMarks = []; return; }
-  const [r, marks, sp] = await Promise.all([fetch('/api/levels?day=' + day), api('/api/marks?day=' + day).catch(() => []),
-    fetch('/api/speech?day=' + day).catch(() => null)]);
+  const asked = day;
+  const [r, marks, sp] = await Promise.all([fetch('/api/levels?day=' + asked), api('/api/marks?day=' + asked).catch(() => []),
+    fetch('/api/speech?day=' + asked).catch(() => null)]);
+  const levels = r.ok ? new Uint8Array(await r.arrayBuffer()) : null, speech = sp && sp.ok ? new Uint8Array(await sp.arrayBuffer()) : null;
+  if (asked !== day) return;                                 // another day was chosen while this was on its way: not ours to show
   // A request that fails keeps the figures already on show for the same day, rather
   // than blanking the chart (and the player's close-up) over one bad answer.
   const same = tlDay === day;
-  if (r.ok) tlData = new Uint8Array(await r.arrayBuffer()); else if (!same) tlData = null;
-  if (sp && sp.ok) speechData = new Uint8Array(await sp.arrayBuffer()); else if (!same) speechData = null;
+  if (levels) tlData = levels; else if (!same) tlData = null;
+  if (speech) speechData = speech; else if (!same) speechData = null;
   tlDay = day;
   speechSummary();
   refreshScan().catch(() => {});

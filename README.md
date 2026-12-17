@@ -113,6 +113,7 @@ These behaviours are written but have not been exercised on the hardware:
 - The recording watchdog's 15-minute and 6-hour steps (the 3 and 5 minute steps, and the count clearing after ten healthy minutes, are tested).
 - Protection following a recording through a rename (a second marker is made under the new name before the move; needs a protected, undated recording and an injected failure).
 - The marks list refusing changes when its recovery fails, and a recording that could not be closed properly at a pause or failed write being repaired at the next start (both need card faults injected).
+- The list of recordings still to be repaired (kept in the board's settings memory when a recording cannot be closed properly, retried at start-up and before each new recording): compiled, never exercised, as it needs a card fault injected.
 - The event history under a failing card (it has its own task so that it cannot hold up the watchdog).
 - The page is tested in a headless desktop browser against replayed answers from the board (speech navigation, speed, speech only, day switching, a failed refresh, Recent events). It has not been tested this way on a phone, nor with real audio through the speech-only skipping.
 - Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.

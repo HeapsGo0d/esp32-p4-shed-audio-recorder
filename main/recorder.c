@@ -256,9 +256,110 @@ static bool finalize_partial(const char *path, uint32_t data_bytes)
     return true;
 }
 
+// ---- recordings still to be repaired ------------------------------------------
+//
+// The journal describes one recording, the current one. A recording whose length could
+// not be put right when it was closed would be forgotten as soon as the next one
+// started, and would then claim its full preallocated 15 minutes. So such recordings
+// are listed here, in the board's own settings memory rather than on the card that has
+// just refused a write, until a repair succeeds.
+
+#define MAX_REPAIRS 4
+typedef struct {
+    uint32_t data_bytes;
+    char path[96];
+} repair_t;
+static uint8_t s_repairs_waiting;        // how many are listed; saves looking when there are none
+
+static void repair_remember(const char *path, uint32_t data_bytes)
+{
+    repair_t r = { .data_bytes = data_bytes }, old;
+    strlcpy(r.path, path, sizeof(r.path));
+    nvs_handle_t nvs;
+    if (nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < MAX_REPAIRS; i++) {
+        char key[16];
+        size_t len = sizeof(old);
+        snprintf(key, sizeof(key), "fix%d", i);
+        if (nvs_get_blob(nvs, key, &old, &len) != ESP_OK) {
+            slot = slot < 0 ? i : slot;
+        } else if (strcmp(old.path, path) == 0) {
+            slot = i;                                         // already listed: refresh it
+            break;
+        }
+    }
+    if (slot >= 0) {
+        char key[16];
+        snprintf(key, sizeof(key), "fix%d", slot);
+        if (nvs_set_blob(nvs, key, &r, sizeof(r)) == ESP_OK && nvs_commit(nvs) == ESP_OK) {
+            s_repairs_waiting = 1;
+        }
+    } else {
+        ESP_LOGE(TAG, "RESULT no room to list %s for repair", path);
+    }
+    nvs_close(nvs);
+}
+
+// A listed recording has been given a new name: the list follows it.
+static void repair_renamed(const char *from, const char *to)
+{
+    nvs_handle_t nvs;
+    if (!s_repairs_waiting || nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    for (int i = 0; i < MAX_REPAIRS; i++) {
+        char key[16];
+        repair_t r;
+        size_t len = sizeof(r);
+        snprintf(key, sizeof(key), "fix%d", i);
+        if (nvs_get_blob(nvs, key, &r, &len) == ESP_OK && len == sizeof(r) && strncmp(r.path, from, sizeof(r.path)) == 0) {
+            strlcpy(r.path, to, sizeof(r.path));
+            nvs_set_blob(nvs, key, &r, sizeof(r));
+            nvs_commit(nvs);
+        }
+    }
+    nvs_close(nvs);
+}
+
+// Try the listed repairs again. Called at start-up and before each new recording.
+static void repair_listed(void)
+{
+    nvs_handle_t nvs;
+    if (!s_repairs_waiting || nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    int left = 0;
+    for (int i = 0; i < MAX_REPAIRS; i++) {
+        char key[16];
+        repair_t r;
+        size_t len = sizeof(r);
+        struct stat st;
+        snprintf(key, sizeof(key), "fix%d", i);
+        if (nvs_get_blob(nvs, key, &r, &len) != ESP_OK || len != sizeof(r)) {
+            continue;
+        }
+        r.path[sizeof(r.path) - 1] = 0;
+        bool gone = stat(r.path, &st) != 0 && errno == ENOENT;   // removed, or renamed since: nothing to do here
+        if (gone || finalize_partial(r.path, r.data_bytes)) {
+            if (!gone) {
+                event_notef("repaired a recording left unfinished earlier: kept %.0f s",
+                            (double)r.data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
+            }
+            nvs_erase_key(nvs, key);
+        } else {
+            left++;
+        }
+    }
+    nvs_commit(nvs);
+    nvs_close(nvs);
+    s_repairs_waiting = left > 0;
+}
+
 // Close off a recording that stops early (a pause, or a write the card refused) and
-// tell the journal. If its header cannot be put right now, the journal keeps saying the
-// file is unfinished, so the next start-up has another go.
+// tell the journal. If its header cannot be put right now, it is listed for repair.
 static void close_early(const char *path, uint32_t data_bytes, int64_t start_wall_s)
 {
     bool fixed = false;
@@ -269,9 +370,10 @@ static void close_early(const char *path, uint32_t data_bytes, int64_t start_wal
         fixed = finalize_partial(path, data_bytes);
     }
     if (!fixed) {
-        storage_failed("could not close a recording properly; it will be repaired at the next start");
+        storage_failed("could not close a recording properly; it will be repaired when the card allows");
         ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
                  path, (unsigned)data_bytes, WAV_HEADER);
+        repair_remember(path, data_bytes);
     }
     journal_write(!fixed, path, data_bytes, start_wall_s);
 }
@@ -333,6 +435,7 @@ static int rename_recording(const char *from, const char *to)
     if (is_protected) {
         unlink(keep_from);
     }
+    repair_renamed(from, to);
     return 0;
 }
 
@@ -394,6 +497,7 @@ static void recover(void)
             ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
                      j.path, (unsigned)j.data_bytes, WAV_HEADER);
             snprintf(s_st.last_fault, sizeof(s_st.last_fault), "not repaired after a power cut: %.38s", j.path + strlen(REC_DIR) + 1);
+            repair_remember(j.path, j.data_bytes);
         }
         char to[96] = "";
         bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
@@ -704,6 +808,7 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
         ESP_LOGE(TAG, "cannot open %s: errno %d", path, errno);
         return -1;
     }
+    repair_listed();
     uint8_t h[WAV_HEADER];
     wav_header(h, FILE_DATA_BYTES);
     if (write(fd, h, sizeof(h)) != sizeof(h) || !journal_write(true, path, 0, dated ? wall_time_of(*start_us) : 0)) {
@@ -1035,6 +1140,8 @@ esp_err_t recorder_start(void)
         ESP_LOGE(TAG, "cannot open journal: errno %d", errno);
         return ESP_FAIL;
     }
+    s_repairs_waiting = 1;                                    // look once: the list survives restarts
+    repair_listed();
     recover();
 
     s_ring = heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM);
