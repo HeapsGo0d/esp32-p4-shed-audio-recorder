@@ -4,7 +4,7 @@ if(CONFIG_SHED_C6_UPDATE)
 endif()
 
 idf_component_register(SRCS "main.c" "sdcard.c" "net.c" "c6_update.c" "stress.c"
-                            "audio_src.c" "clock.c" "recorder.c" "web.c" "live.c" "ota.c" "tls.c" "health.c" "enhance.c"
+                            "audio_src.c" "clock.c" "recorder.c" "web.c" "live.c" "ota.c" "tls.c" "health.c" "enhance.c" "speech.c"
                        INCLUDE_DIRS "."
                        REQUIRES fatfs esp_wifi esp_driver_gpio esp_psram nvs_flash esp_timer
                                 app_update bootloader_support nvs_flash

@@ -90,10 +90,10 @@ static int64_t s_capture_start_us;
 static volatile uint64_t s_frames_captured;  // includes dropped frames, so it tracks real time
 static uint64_t s_frames_written;
 static uint32_t s_boot_count, s_file_seq;
-static pending_t s_pending[MAX_PENDING];
+static pending_t *s_pending;                 // MAX_PENDING entries, in external memory (13 KB that internal memory cannot spare)
 static int s_n_pending;
 static float s_mean_square[AUDIO_CHANNELS];
-static volatile StreamBufferHandle_t s_live_sink;
+static volatile StreamBufferHandle_t s_live_sink, s_speech_sink;
 
 // Pause state. The writer task decides; the capture task only reads s_paused.
 enum { PAUSE_OFF, PAUSE_TIMED, PAUSE_UNTIL_RESUMED };
@@ -463,6 +463,8 @@ void recorder_tidy_day(const char *day_dir)
         char path[160];
         snprintf(path, sizeof(path), "%s/" REC_LEVELS_FILE, day_dir);
         unlink(path);
+        snprintf(path, sizeof(path), "%s/" REC_SPEECH_FILE, day_dir);
+        unlink(path);
         rmdir(day_dir);                                       // fails harmlessly if anything else is there
     }
 }
@@ -603,13 +605,18 @@ static void capture_task(void *arg)
             sec_peak = sec_frames = 0;
             sec_squares = 0;
         }
-        StreamBufferHandle_t sink = s_live_sink;
-        if (sink) {
+        StreamBufferHandle_t sink = s_live_sink, speech = s_speech_sink;
+        if (sink || speech) {
             static int16_t mono[CAPTURE_FRAMES];
             for (int i = 0; i < CAPTURE_FRAMES; i++) {
                 mono[i] = block[i * AUDIO_CHANNELS];
             }
-            xStreamBufferSend(sink, mono, sizeof(mono), 0);
+            if (sink) {
+                xStreamBufferSend(sink, mono, sizeof(mono), 0);
+            }
+            if (speech && xStreamBufferSpacesAvailable(speech) >= sizeof(mono)) {
+                xStreamBufferSend(speech, mono, sizeof(mono), 0);   // whole blocks or nothing; never waits
+            }
         }
         if (!ring_put((const uint8_t *)block, sizeof(block))) {
             s_st.overrun_frames += CAPTURE_FRAMES;            // writer fell 20 s behind: audio lost
@@ -930,11 +937,18 @@ static void writer_task(void *arg)
 // ---- public -----------------------------------------------------------------
 
 void recorder_set_live_sink(StreamBufferHandle_t sink) { s_live_sink = sink; }
+void recorder_set_speech_sink(StreamBufferHandle_t sink) { s_speech_sink = sink; }
 
 void recorder_wav_header(uint8_t *header, uint32_t data_bytes) { wav_header(header, data_bytes); }
 
 esp_err_t recorder_start(void)
 {
+    if (!s_pending) {
+        s_pending = heap_caps_calloc_prefer(MAX_PENDING, sizeof(pending_t), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+        if (!s_pending) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     nvs_handle_t nvs;
     if (nvs_open("recorder", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_get_u32(nvs, "boots", &s_boot_count);

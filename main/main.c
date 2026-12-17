@@ -15,6 +15,7 @@
 #include "sdcard.h"
 #include "web.h"
 #include "health.h"
+#include "speech.h"
 
 static const char *TAG = "main";
 
@@ -53,5 +54,6 @@ void app_main(void)
         }
     }
     health_start();
+    speech_start();
     ota_confirm_when_healthy(sd == ESP_OK);
 }

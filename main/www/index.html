@@ -7,11 +7,11 @@
 <style>
 :root {
   --bg: #f4f5f2; --card: #ffffff; --ink: #1c211d; --muted: #667069; --line: #dfe3dc;
-  --accent: #2f6f4f; --accent-ink: #ffffff; --warn: #b3541e; --rec: #c2362b;
+  --accent: #2f6f4f; --accent-ink: #ffffff; --warn: #b3541e; --rec: #c2362b; --speech: #7a4fb5;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #141815; --card: #1d231f; --ink: #e8ece8; --muted: #9aa59d; --line: #2e3731;
-          --accent: #6fbf95; --accent-ink: #0f1511; --warn: #e39a66; --rec: #ef6a5e; }
+          --accent: #6fbf95; --accent-ink: #0f1511; --warn: #e39a66; --rec: #ef6a5e; --speech: #c3a4f0; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -77,6 +77,7 @@ details.card summary { cursor: pointer; font-weight: 600; }
 .uselegend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 13px; margin-top: 6px; }
 .uselegend b { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
 #timeline { width: 100%; height: 84px; display: block; cursor: pointer; touch-action: manipulation; }
+#zoom { width: 100%; height: 60px; display: none; cursor: pointer; touch-action: manipulation; margin: 4px 0; }
 .tlhead { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; margin-bottom: 4px; }
 .bulk { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-bottom: 10px; }
 .bulk label { display: flex; align-items: center; gap: 6px; margin-right: auto; }
@@ -147,6 +148,11 @@ details.more dd { margin: 0; }
     <div class="card" id="tlcard" style="margin-top:10px">
       <div class="tlhead"><span>Loudness through the day (tap to play from that time)</span><span id="tltext"></span></div>
       <canvas id="timeline" role="img" aria-label="Loudness through the day"></canvas>
+      <div id="speechrow" hidden style="margin-top:8px">
+        <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--speech);margin-right:4px"></span><span id="speechtext"></span>
+        <button id="speechprev">◀ Previous speech</button> <button id="speechnext">Next speech ▶</button>
+        <div id="scanrow" hidden style="margin-top:6px"><span id="scantext"></span> <button id="scango">Look for speech in them</button><button id="scanstop" hidden>Stop</button></div>
+      </div>
       <div class="marks" id="marks"></div>
     </div>
     <div class="tools" id="tools">
@@ -264,6 +270,7 @@ details.more dd { margin: 0; }
 
 <div id="player"><div>
   <small id="nowplaying"></small>
+  <canvas id="zoom" role="img" aria-label="Loudness and speech through this recording"></canvas>
   <audio id="audio" controls preload="none"></audio>
 </div></div>
 
@@ -648,10 +655,31 @@ $('bulkdel').onclick = async () => {
 let tlData = null, dayMarks = [];
 async function refreshTimeline() {
   if (!day || day === 'unsynced') { tlData = null; dayMarks = []; return; }
-  const [r, marks] = await Promise.all([fetch('/api/levels?day=' + day), api('/api/marks?day=' + day).catch(() => [])]);
+  const [r, marks, sp] = await Promise.all([fetch('/api/levels?day=' + day), api('/api/marks?day=' + day).catch(() => []),
+    fetch('/api/speech?day=' + day).catch(() => null)]);
   tlData = r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
+  speechData = sp && sp.ok ? new Uint8Array(await sp.arrayBuffer()) : null;
+  // Stretches of speech: runs of 10-second slots with speech, joined across gaps of up to 30 seconds.
+  speechRuns = [];
+  let heardSlots = 0;
+  if (speechData) for (let i = 0, last = -99; i < speechData.length; i++) {
+    if (speechData[i]) heardSlots++;
+    if (!isSpeech(speechData[i])) continue;
+    if (i - last <= 4 && speechRuns.length) speechRuns[speechRuns.length - 1].end = (i + 1) * 10;
+    else speechRuns.push({ start: i * 10, end: (i + 1) * 10 });
+    last = i;
+  }
+  // Recorded pieces with no speech mark (made before marking existed, or while it was off).
+  unmarked = 0;
+  if (tlData) for (let i = 0; i < 8640; i++) if (tlData[i * 2] && !(speechData && speechData[i])) unmarked++;
+  $('speechrow').hidden = !heardSlots && !unmarked;
+  refreshScan().catch(() => {});
+  const total = speechRuns.reduce((n, r) => n + r.end - r.start, 0);
+  $('speechtext').textContent = speechRuns.length ? `Speech: ${speechRuns.length} stretch${speechRuns.length > 1 ? 'es' : ''}, ${hm(total)} in all ` : 'No speech heard on this day ';
+  $('speechprev').disabled = $('speechnext').disabled = !speechRuns.length;
   dayMarks = marks;
   drawTimeline();
+  drawZoom();
   const box = $('marks');
   box.innerHTML = '';
   for (const m of marks) {
@@ -665,6 +693,42 @@ async function refreshTimeline() {
     box.append(chip);
   }
 }
+// Speech marking: a slot counts as speech when at least a tenth of it (about a second) was.
+let speechData = null, speechRuns = [];
+const isSpeech = v => v >= 11;
+function speechJump(dir) {
+  const now = secsOf($('tfrom').value), t = isNaN(now) ? (dir > 0 ? -1 : 86400) : now;
+  const r = dir > 0 ? speechRuns.find(r => r.start > t + 5) : [...speechRuns].reverse().find(r => r.start < t - 5);
+  if (r) playAt(Math.max(0, r.start - 2));
+  else $('toolmsg').textContent = dir > 0 ? 'No later speech on this day.' : 'No earlier speech on this day.';
+}
+// Marking recordings made earlier takes about a quarter of their length.
+let unmarked = 0, scanTimer = null;
+async function refreshScan() {
+  clearTimeout(scanTimer);
+  const s = await api('/api/speechscan');
+  const here = s.busy && s.day === day;
+  $('scanrow').hidden = !s.available || (!here && unmarked < 6);
+  $('scango').hidden = s.busy;
+  $('scanstop').hidden = !here;
+  if (here) {
+    const left = (s.total - s.done) * 2.3;
+    $('scantext').textContent = s.total ? `Looking for speech: ${Math.round(100 * s.done / s.total)}% done, about ${left >= 90 ? Math.round(left / 60) + ' minutes' : 'a minute'} left.` : 'Looking for speech: starting.';
+    scanTimer = setTimeout(async () => { await refreshTimeline().catch(() => {}); }, 15000);
+  } else if (s.busy) {
+    $('scantext').textContent = `Busy looking for speech in ${s.day}; try this day when that has finished.`;
+  } else {
+    $('scantext').textContent = `${hm(unmarked * 10)} of this day's recordings have not been checked for speech (about ${Math.max(1, Math.round(unmarked * 2.3 / 60))} minutes to do).`;
+  }
+}
+$('scango').onclick = async () => {
+  try { await api('/api/speechscan?day=' + day, { method: 'POST' }); } catch (err) { $('scantext').textContent = err.message; return; }
+  refreshScan().catch(() => {});
+};
+$('scanstop').onclick = async () => { await api('/api/speechscan?stop=1', { method: 'POST' }).catch(() => {}); setTimeout(() => refreshTimeline().catch(() => {}), 1500); };
+$('speechnext').onclick = () => speechJump(1);
+$('speechprev').onclick = () => speechJump(-1);
+
 // Play from a time of day, if anything was recorded then.
 function playAt(t) {
   const f = dayFiles.find(f => f.start <= t && t < f.start + f.seconds);
@@ -695,7 +759,11 @@ function drawTimeline(markAt) {
       if (!n) continue;
       const y = v => base * Math.max(0, Math.min(1, (-(v - 1) / 2 - floor) / -floor));
       g.fillStyle = col('--line'); g.fillRect(x, base - y(peak), 1, y(peak));
-      g.fillStyle = col('--accent'); g.fillRect(x, base - y(sum / n), 1, y(sum / n));
+      // Columns where speech was heard are drawn in the speech colour, with a tick along the top.
+      let said = false;
+      if (speechData) for (let i = a; i < b && !said; i++) said = isSpeech(speechData[i]);
+      g.fillStyle = col(said ? '--speech' : '--accent'); g.fillRect(x, base - y(sum / n), 1, y(sum / n));
+      if (said) g.fillRect(x, 0, 1, 4);
     }
   }
   g.fillStyle = col('--muted'); g.font = '11px system-ui, sans-serif'; g.textBaseline = 'bottom';
@@ -715,10 +783,55 @@ $('timeline').onclick = e => {
   const box = $('timeline').getBoundingClientRect(), t = Math.floor((e.clientX - box.left) / box.width * 86400);
   playAt(t);
 };
-window.addEventListener('resize', () => drawTimeline());
+window.addEventListener('resize', () => { drawTimeline(); drawZoom(); });
+
+// Close-up of the recording being played: its loudness in 10-second bars, speech in the
+// speech colour, a line at the playing position. Tap to move there.
+let zoom = null;
+function setZoom(url) {
+  const m = url && url.match(/^\/rec\/([^/]+)\/(.+)$/), f = m && m[1] === day && dayFiles.find(f => f.name === m[2]);
+  zoom = f && tlData ? { url, start: f.start, seconds: f.seconds } : null;
+  $('zoom').style.display = zoom ? 'block' : 'none';
+  drawZoom();
+}
+function drawZoom() {
+  if (!zoom || !tlData) return;
+  const c = $('zoom'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w) return;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d'), css = getComputedStyle(document.documentElement), col = n => css.getPropertyValue(n).trim();
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  const base = h - 13, floor = -70, x = t => (t - zoom.start) / zoom.seconds * w;
+  const y = v => base * Math.max(0, Math.min(1, (-(v - 1) / 2 - floor) / -floor));
+  for (let i = Math.floor(zoom.start / 10); i * 10 < zoom.start + zoom.seconds && i < 8640; i++) {
+    const peak = tlData[i * 2], avg = tlData[i * 2 + 1];
+    if (!peak) continue;
+    const a = Math.max(0, x(i * 10)), b = Math.min(w, x(i * 10 + 10)), said = speechData && isSpeech(speechData[i]);
+    g.fillStyle = col('--line'); g.fillRect(a, base - y(peak), Math.max(1, b - a - 1), y(peak));
+    g.fillStyle = col(said ? '--speech' : '--accent'); g.fillRect(a, base - y(avg), Math.max(1, b - a - 1), y(avg));
+    if (said) g.fillRect(a, 0, Math.max(1, b - a - 1), 4);
+  }
+  g.fillStyle = col('--muted'); g.font = '11px system-ui, sans-serif'; g.textBaseline = 'bottom';
+  const step = zoom.seconds > 600 ? 300 : zoom.seconds > 120 ? 60 : 10;
+  for (let t = Math.ceil(zoom.start / step) * step; t <= zoom.start + zoom.seconds; t += step) {
+    g.fillRect(Math.min(x(t), w - 1), base, 1, 3);
+    g.textAlign = x(t) < 20 ? 'left' : x(t) > w - 20 ? 'right' : 'center';
+    g.fillText(hhmmss(t).slice(0, step < 60 ? 8 : 5), x(t), h);
+  }
+  const a = $('audio');
+  if (playing === zoom.url && !isNaN(a.currentTime)) { g.fillStyle = col('--rec'); g.fillRect(Math.min(w - 2, a.currentTime / zoom.seconds * w), 0, 2, base); }
+}
+$('audio').addEventListener('timeupdate', drawZoom);
+$('zoom').onclick = e => {
+  if (!zoom) return;
+  const box = $('zoom').getBoundingClientRect(), t = (e.clientX - box.left) / box.width * zoom.seconds, a = $('audio');
+  if (playing !== zoom.url) play(zoom.url, $('nowplaying').textContent, t); else { a.currentTime = t; a.play(); }
+};
 
 function play(url, label, offset) {
   playing = url;
+  setZoom(url);
   if (liveWs) stopLive();
   $('player').style.display = 'block';
   $('nowplaying').textContent = label;

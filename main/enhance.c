@@ -6,6 +6,7 @@
 #include "enhance.h"
 #include "board.h"
 #include "recorder.h"
+#include "web.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 #include "esp_nnbf.h"
 #include "esp_nsn_models.h"
 #include "esp_timer.h"
+#include "esp_vadn_models.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
@@ -58,7 +60,8 @@ static struct {
 #define W_NNBF 0.80f
 #define W_NNBF_CLEAN 1.48f
 #define W_GSC  0.20f
-#define W_TOTAL (W_READ + 2 * W_COPY + W_ADD + W_NS + (W_ADD + W_NS) + W_NNBF + W_NNBF_CLEAN + W_GSC + (W_GSC + W_NS))
+#define W_VAD  0.10f
+#define W_TOTAL (W_READ + 2 * W_COPY + W_VAD + W_ADD + W_NS + (W_ADD + W_NS) + W_NNBF + W_NNBF_CLEAN + W_GSC + (W_GSC + W_NS))
 
 static void begin_step(float weight)
 {
@@ -68,6 +71,26 @@ static void begin_step(float weight)
 }
 
 static srmodel_list_t *s_models;
+
+void enhance_prefer_external(bool on)
+{
+    static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+    static int users;
+    portENTER_CRITICAL(&lock);
+    users += on ? 1 : -1;
+    int n = users;
+    portEXIT_CRITICAL(&lock);
+    // Requests of this many bytes or more go to external memory first.
+    heap_caps_malloc_extmem_enable(n > 0 ? 16 : CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
+}
+
+void *enhance_models_ptr(void)
+{
+    if (!s_models) {
+        s_models = esp_srmodel_init("model");              // maps the models; stays loaded
+    }
+    return s_models;
+}
 
 static void set_step(const char *text)
 {
@@ -186,8 +209,10 @@ static void high_pass(int16_t *x, int n)
 // click cannot decide it, as it would the single highest peak.
 static int loud_level(const int16_t *x, int n)
 {
-    static uint32_t hist[2048];                            // how many samples at each level, in steps of 16
-    memset(hist, 0, sizeof(hist));
+    uint32_t *hist = heap_caps_calloc(2048, sizeof(uint32_t), MALLOC_CAP_SPIRAM);   // samples at each level, in steps of 16
+    if (!hist) {
+        return 32767;
+    }
     int from = n > 4 * SETTLE ? SETTLE : 0;
     for (int i = from; i < n; i++) {
         hist[(x[i] < 0 ? -(x[i] + 1) : x[i]) >> 4]++;
@@ -197,6 +222,7 @@ static int loud_level(const int16_t *x, int n)
     while (level > 0 && above + hist[level] <= limit) {
         above += hist[level--];
     }
+    free(hist);
     return level * 16 + 8;
 }
 
@@ -281,7 +307,11 @@ static void two_mics_added(const int16_t *l, const int16_t *r, int16_t *out, int
 static bool noise_reduction(const char *model, const int16_t *in, int16_t *out, int n)
 {
     const esp_nsn_iface_t *ns = esp_nsnet_handle_from_name((char *)model);
+    size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    enhance_prefer_external(true);
     esp_nsn_data_t *h = ns ? ns->create((char *)model) : NULL;
+    enhance_prefer_external(false);
+    ESP_LOGI(TAG, "noise reduction took %d KB of internal memory", (int)(before - heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) / 1024);
     if (!h) {
         return false;
     }
@@ -309,8 +339,17 @@ static bool neural_beamformer(const char *model, int16_t *l, int16_t *r, int16_t
     cfg.channel_num = 2;
     cfg.ref_channel = 0;
     cfg.enable_post_filter = post_filter;
+    // This one takes 78 KB of internal memory whatever it is told, which is most of what
+    // the Wi-Fi link has to spare. Downloads need the same memory, so they take turns:
+    // wait for any in progress, then hold new ones off until this step is done.
+    web_hold_downloads(true);
+    size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    enhance_prefer_external(true);
     esp_nnbf_data_t *h = esp_nnbf_create((char *)model, &cfg);
+    enhance_prefer_external(false);
+    ESP_LOGI(TAG, "neural beamformer took %d KB of internal memory", (int)(before - heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) / 1024);
     if (!h) {
+        web_hold_downloads(false);
         return false;
     }
     int chunk = esp_nnbf_get_samp_chunksize(h);
@@ -331,6 +370,7 @@ static bool neural_beamformer(const char *model, int16_t *l, int16_t *r, int16_t
     }
     ESP_LOGI(TAG, "neural beamformer used its fallback %d times", esp_nnbf_get_fallback_count(h));
     esp_nnbf_destroy(h);
+    web_hold_downloads(false);
     return true;
 }
 
@@ -340,8 +380,12 @@ static bool adaptive_beamformer(const int16_t *l, const int16_t *r, int16_t *out
 {
     PlaneCoord mics[2] = { { -MIC_SPACING / 2, 0, 0 }, { MIC_SPACING / 2, 0, 0 } };
     enum { FRAME = 128, DOA_FRAME = 1024 };
+    size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    enhance_prefer_external(true);
     gsc_handle_t *gsc = esp_gsc_create(mics, 2);
     doa_handle_t *doa = esp_doa_create(OUT_RATE, 20, MIC_SPACING, DOA_FRAME);
+    enhance_prefer_external(false);
+    ESP_LOGI(TAG, "adaptive beamformer took %d KB of internal memory", (int)(before - heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) / 1024);
     bool ok = gsc && doa;
     float angle = 90;                                      // straight ahead until the first estimate
     int16_t frame[FRAME * 2];
@@ -366,6 +410,35 @@ static bool adaptive_beamformer(const int16_t *l, const int16_t *r, int16_t *out
         esp_doa_destroy(doa);
     }
     return ok;
+}
+
+// ---- speech detection ------------------------------------------------------------------
+
+// For each second of the clip, what share of it the neural detector called speech (0-100).
+// The same detector, on the same un-raised audio, as the live marking in speech.c.
+static bool detect_speech(const char *model, const int16_t *x, int n, uint8_t *share)
+{
+    int seconds = n / OUT_RATE;
+    memset(share, 0, seconds);
+    const esp_vadn_iface_t *vn = model ? esp_vadn_handle_from_name(model) : NULL;
+    enhance_prefer_external(true);
+    model_iface_data_t *h = vn ? vn->create(model, VAD_MODE_0, 1, 96, 320) : NULL;
+    enhance_prefer_external(false);
+    if (!h) {
+        return false;
+    }
+    int chunk = vn->get_samp_chunksize(h);
+    for (int i = 0; i + chunk <= n; i += chunk) {
+        if (vn->detect(h, (int16_t *)x + i) == VAD_SPEECH && i / OUT_RATE < seconds) {
+            int add = 100 * chunk / OUT_RATE + 1;
+            share[i / OUT_RATE] = share[i / OUT_RATE] + add > 100 ? 100 : share[i / OUT_RATE] + add;
+        }
+        if ((i / chunk) % 16 == 0) {
+            vTaskDelay(1);
+        }
+    }
+    vn->destroy(h);
+    return true;
 }
 
 // ---- the job -----------------------------------------------------------------------------
@@ -426,6 +499,7 @@ static void run(void *arg)
     // Shed recordings are very quiet (around -50 dB), far below what the speech library
     // expects, and its beamformer misbehaves down there. Bring both microphones up by the
     // same amount first, which leaves the relationship between them untouched.
+    memcpy(b, l, n * 2);                                   // the left microphone before it is raised, for the speech trial
     int in_level = loud_level(l, n), in_r = loud_level(r, n);
     float pre = 6000.0f / (in_level > in_r ? in_level : in_r);
     pre = pre > 100 ? 100 : pre < 1 ? 1 : pre;
@@ -434,6 +508,27 @@ static void run(void *arg)
     ESP_LOGW(TAG, "RESULT both microphones raised by %.0f dB before processing", 20 * log10f(pre));
     if (info) {
         fprintf(info, "# both microphones raised by %.0f dB before processing\n", 20 * log10f(pre));
+    }
+    // Where the detector hears speech, second by second, kept with the set as speech.txt.
+    {
+        uint8_t *d = heap_caps_calloc(1, seconds, MALLOC_CAP_SPIRAM);
+        char *vad_model = s_models ? esp_srmodel_filter(s_models, ESP_VADN_PREFIX, NULL) : NULL;
+        begin_step(W_VAD);
+        set_step("looking for speech");
+        snprintf(path, sizeof(path), SD_MOUNT_POINT "/enh/%s/speech.txt", s_job.set);
+        FILE *sp = d && detect_speech(vad_model, b, n, d) ? fopen(path, "w") : NULL;
+        if (sp) {
+            fprintf(sp, "second\tlevel_db\tspeech_percent\n");
+            for (int i = 0; i < seconds; i++) {
+                double sum = 0;
+                for (int k = 0; k < OUT_RATE; k++) {
+                    sum += (double)b[i * OUT_RATE + k] * b[i * OUT_RATE + k];
+                }
+                fprintf(sp, "%d\t%.1f\t%d\n", i, 10 * log10(sum / OUT_RATE / (32768.0 * 32768.0) + 1e-12), d[i]);
+            }
+            fclose(sp);
+        }
+        free(d);
     }
     VERSION("2_two_mics_added", "both microphones added together", W_ADD, (two_mics_added(l, r, a, n), true));
 
@@ -467,7 +562,7 @@ done:
     ESP_LOGW(TAG, "RESULT enhancement run ended: %s; internal memory low point %u KB", s_job.step,
              (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
     s_job.busy = false;
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);                             // the stack is in external memory
 }
 
 esp_err_t enhance_start(const char *day, int start, int len)
@@ -478,9 +573,7 @@ esp_err_t enhance_start(const char *day, int start, int len)
     if (len < 5 || len > ENHANCE_MAX_SECONDS || start < 0 || start >= 86400 || strlen(day) != 10) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!s_models) {
-        s_models = esp_srmodel_init("model");              // maps the models; stays loaded
-    }
+    enhance_models_ptr();
     s_job.busy = true;
     strlcpy(s_job.day, day, sizeof(s_job.day));
     s_job.start = start;

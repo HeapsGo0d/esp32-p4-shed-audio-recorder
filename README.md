@@ -61,6 +61,34 @@ warmed up on the first two seconds because the beamformer's first second is unus
 and `main/CMakeLists.txt` links `libnn_beamforming.a` itself because esp-sr 2.6.2 ships
 it without linking it.
 
+## Speech marking
+
+A low-priority task listens to a copy of the audio as it is recorded and notes, for every
+10 seconds, how much of it a neural speech detector (Espressif vadnet) called speech. The
+day's loudness chart draws those stretches in a second colour, with Previous speech and
+Next speech buttons to step through them. The marks are `rec/<day>/speech.bin` on the card
+(one byte per 10 seconds: 0 = not listened to, otherwise 1 + the percentage that was
+speech). Audio is marked as it is recorded. For recordings made before that (or while
+marking was off) the chart offers "Look for speech in them", a scan of that day's unmarked
+pieces, newest first, taking about a quarter of their length; it can be stopped and keeps
+what it has done. Playing a recording also shows a close-up of its 15 minutes with the
+same marks; tap it to move within the recording.
+
+The detector and the enhancement models live in the `model` flash partition, which is
+written when flashing over USB. A firmware update over Wi-Fi does not carry it; without it
+the recorder works as before and speech marking simply stays off.
+
+### Internal memory
+
+The chip's internal memory is what the card and the Wi-Fi link depend on, and only part
+of what the status page calls "fast memory" can be used for their buffers (requests start
+being refused with about 45 KB still showing free). The speech library is therefore kept
+out of it: its models are created with small requests steered to external memory
+(`enhance_prefer_external`), download tasks have their stacks in external memory, and the
+one step that takes internal memory regardless (the neural beamformer, 78 KB) holds new
+downloads off until it has finished. Tasks whose stacks are in external memory must not
+read flash (that is why the models are loaded at start-up on the main task).
+
 ## Not yet tested
 
 These behaviours are written but have not been exercised on the hardware:
@@ -70,6 +98,8 @@ These behaviours are written but have not been exercised on the hardware:
 - A successful password change from the page (refusals are tested).
 - Marks and protection markers surviving a power cut at the moment they are written.
 - The recording watchdog clearing its count after ten healthy minutes, and its 15-minute and 6-hour steps (the 3 and 5 minute steps are tested).
+- Speech marking on live speech: the scan marked a test recording exactly where the speech was, and the live task writes its marks, but nobody has yet spoken while the live task was running.
+- The close-up graph and the speech controls have not been seen in a browser.
 - Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.
 - Retention on a full card, including a card full of protected recordings.
 - A download that stalls, retries for 30 seconds and then gives up.

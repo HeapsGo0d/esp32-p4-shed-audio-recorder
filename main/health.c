@@ -37,13 +37,16 @@ static char s_restart_note[96];
 static health_t s_h = { .temp_c = -273, .temp_max_c = -273, .cpu_pct = { -1, -1 } };
 
 // Memory requests that were refused: counted here, logged from the health task.
-static volatile unsigned s_alloc_fails, s_alloc_fail_size, s_alloc_fail_caps;
+static volatile unsigned s_alloc_fails, s_alloc_fail_size, s_alloc_fail_caps, s_alloc_fail_free;
+static const char *volatile s_alloc_fail_who = "";
 
 static void alloc_failed(size_t size, uint32_t caps, const char *function_name)
 {
     s_alloc_fails++;
     s_alloc_fail_size = size;
     s_alloc_fail_caps = caps;
+    s_alloc_fail_who = function_name ? function_name : "";
+    s_alloc_fail_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);   // at that moment, not when it is logged
 }
 
 static void health_task(void *arg)
@@ -112,8 +115,8 @@ static void health_task(void *arg)
         }
         if (s_alloc_fails != fails_logged) {
             fails_logged = s_alloc_fails;
-            ESP_LOGW(TAG, "RESULT memory request refused (%u so far): last was %u bytes, caps 0x%x; internal free %u",
-                     fails_logged, s_alloc_fail_size, s_alloc_fail_caps, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+            ESP_LOGW(TAG, "RESULT memory request refused (%u so far): last was %u bytes, caps 0x%x, from %s; internal free then %u",
+                     fails_logged, s_alloc_fail_size, s_alloc_fail_caps, s_alloc_fail_who, s_alloc_fail_free);
         }
         if (s_h.cpu_pct[0] >= 0 && t < 20 * 1000000) {
             ESP_LOGI(TAG, "RESULT chip %.1f C, cpu %d%% and %d%%", s_h.temp_c, s_h.cpu_pct[0], s_h.cpu_pct[1]);

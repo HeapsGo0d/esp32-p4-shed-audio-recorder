@@ -14,6 +14,7 @@
 #include "tls.h"
 #include "health.h"
 #include "enhance.h"
+#include "speech.h"
 #include "esp_https_server.h"
 #include "recorder.h"
 #include "stress.h"
@@ -30,6 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "esp_heap_caps.h"
+#include "freertos/idf_additions.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -523,7 +525,9 @@ static bool rec_path(const char *uri, char *out, size_t len)
         return false;
     }
     *slash = 0;
-    if (!safe_name(day) || !safe_name(slash + 1) || !is_wav(slash + 1)) {
+    size_t flen = strlen(slash + 1);
+    bool text = enh && flen > 4 && strcmp(slash + 1 + flen - 4, ".txt") == 0;   // a set's notes
+    if (!safe_name(day) || !safe_name(slash + 1) || !(is_wav(slash + 1) || text)) {
         return false;
     }
     snprintf(out, len, "%s/%s/%s", enh ? ENH_ROOT : REC_ROOT, day, slash + 1);
@@ -634,6 +638,66 @@ static esp_err_t h_bulk(httpd_req_t *req)
     }
     char out[64];
     snprintf(out, sizeof(out), "{\"done\":%d,\"skipped\":%d}", done, skipped);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+// GET /api/speech?day=2026-12-15 -> 8640 bytes, one per 10 seconds of the day:
+// 0 = not listened to, otherwise 1 + the percentage of it that was speech.
+static esp_err_t h_speech(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[64], day[24] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "day", day, sizeof(day)) != ESP_OK || !safe_name(day)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad day");
+    }
+    uint8_t *out = malloc(REC_SPEECH_BYTES);
+    if (!out) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    speech_read_day(day, out);
+    httpd_resp_set_type(req, "application/octet-stream");
+    esp_err_t err = httpd_resp_send(req, (const char *)out, REC_SPEECH_BYTES);
+    free(out);
+    return err;
+}
+
+// GET /api/speechscan                 -> whether a scan of earlier recordings is running, and how far it is
+// POST /api/speechscan?day=2026-12-15 -> mark that day's recordings that have no speech marks yet
+// POST /api/speechscan?stop=1         -> stop the scan (what it has done is kept)
+static esp_err_t h_scan(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[64], day[24] = "", out[200], esc[80];
+    if (req->method == HTTP_POST) {
+        if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "which day?");
+        }
+        if (strstr(q, "stop=1")) {
+            speech_scan_stop();
+        } else if (httpd_query_key_value(q, "day", day, sizeof(day)) != ESP_OK || !safe_name(day) ||
+                   strlen(day) != 10 || !isdigit((unsigned char)day[0])) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "which day?");
+        } else {
+            esp_err_t err = speech_scan_start(day);
+            if (err == ESP_ERR_INVALID_STATE) {
+                httpd_resp_set_status(req, "409 Conflict");
+                return httpd_resp_sendstr(req, "a scan is already running");
+            }
+            if (err != ESP_OK) {
+                return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                           err == ESP_ERR_NOT_SUPPORTED ? "speech marking is not available on this board" : "could not start");
+            }
+        }
+    }
+    bool busy;
+    const char *sday, *note;
+    int done, total;
+    speech_scan_status(&busy, &sday, &done, &total, &note);
+    json_str(esc, sizeof(esc), note);
+    snprintf(out, sizeof(out), "{\"available\":%s,\"busy\":%s,\"day\":\"%s\",\"done\":%d,\"total\":%d,\"note\":\"%s\"}",
+             speech_running() ? "true" : "false", busy ? "true" : "false", sday, done, total, esc);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, out);
 }
@@ -992,6 +1056,17 @@ done:
     free(buf);
 }
 
+void web_hold_downloads(bool hold)
+{
+    for (int i = 0; s_download_slots && i < MAX_DOWNLOADS; i++) {
+        if (hold) {
+            xSemaphoreTake(s_download_slots, portMAX_DELAY);
+        } else {
+            xSemaphoreGive(s_download_slots);
+        }
+    }
+}
+
 static void download_task(void *arg)
 {
     httpd_req_t *req = arg;
@@ -1002,7 +1077,7 @@ static void download_task(void *arg)
     }
     httpd_req_async_handler_complete(req);
     xSemaphoreGive(s_download_slots);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);                                // its stack is in external memory
 }
 
 // GET /rec/<day>/<file> and GET /api/clip: handed to a worker so the server stays responsive.
@@ -1011,11 +1086,13 @@ static esp_err_t h_rec_get(httpd_req_t *req)
     REQUIRE_AUTH(req);
     if (xSemaphoreTake(s_download_slots, 0) != pdTRUE) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_sendstr(req, "too many downloads at once\n");
+        return httpd_resp_sendstr(req, "too many downloads at once, or speech enhancement is using the memory; try again shortly\n");
     }
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK ||
-        xTaskCreatePinnedToCore(download_task, "download", 10240, copy, 5, NULL, 0) != pdPASS) {
+        // The stack goes in external memory: three downloads would otherwise take 30 KB of
+        // the internal memory that the Wi-Fi link needs for its packets at that very moment.
+        xTaskCreatePinnedToCoreWithCaps(download_task, "download", 10240, copy, 5, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         if (copy) {
             httpd_req_async_handler_complete(copy);
         }
@@ -1633,6 +1710,9 @@ static void register_all(httpd_handle_t srv)
         { .uri = "/api/list", .method = HTTP_GET, .handler = h_list },
         { .uri = "/api/level", .method = HTTP_GET, .handler = h_level },
         { .uri = "/api/levels", .method = HTTP_GET, .handler = h_levels },
+        { .uri = "/api/speech", .method = HTTP_GET, .handler = h_speech },
+        { .uri = "/api/speechscan", .method = HTTP_GET, .handler = h_scan },
+        { .uri = "/api/speechscan", .method = HTTP_POST, .handler = h_scan },
         { .uri = "/api/bulk", .method = HTTP_POST, .handler = h_bulk },
         { .uri = "/api/pause", .method = HTTP_POST, .handler = h_pause },
         { .uri = "/api/mark", .method = HTTP_POST, .handler = h_mark },

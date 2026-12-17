@@ -39,6 +39,8 @@ typedef struct {
 // otherwise the level is -(value - 1) / 2 dB relative to full scale.
 #define REC_LEVELS_FILE      "levels.bin"
 #define REC_LEVELS_BYTES     (86400 * 2)
+#define REC_SPEECH_FILE      "speech.bin"        // written by speech.c: one byte per 10 seconds
+#define REC_SPEECH_BYTES     8640
 
 // Pause recording: minutes > 0 for a timed pause (needs the clock to be known),
 // minutes < 0 until resumed, 0 to resume now. Survives a restart or power cut.
@@ -69,3 +71,5 @@ void recorder_test_fail(char kind, int count);
 // live listening; NULL turns the copy off. Never blocks capture: if the buffer is
 // full the audio is simply not copied.
 void recorder_set_live_sink(StreamBufferHandle_t sink);
+// A second copy of the same audio (left channel, 48 kHz) for the speech marker. Never waited for.
+void recorder_set_speech_sink(StreamBufferHandle_t sink);

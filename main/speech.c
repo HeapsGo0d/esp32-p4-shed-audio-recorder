@@ -1,0 +1,418 @@
+#include "speech.h"
+#include "board.h"
+#include "clock.h"
+#include "enhance.h"
+#include "recorder.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_vadn_models.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"
+#include "freertos/task.h"
+#include "model_path.h"
+
+static const char *TAG = "speech";
+
+#define IN_RATE   48000
+#define BLOCK     480                    // 10 ms of input makes 160 samples at 16 kHz
+#define TAPS      48
+#define MIN_HEARD (5 * 16000)            // a 10-second slot counts only if at least half of it was heard
+
+static StreamBufferHandle_t s_audio;
+static volatile bool s_running;
+
+bool speech_running(void) { return s_running; }
+
+static float s_taps[TAPS];                                // low-pass at 7 kHz before dropping to 16 kHz
+static SemaphoreHandle_t s_lock;                          // guards the marks files: the live task and a scan both write them
+
+// `in` holds TAPS samples of history then `n` new ones (a multiple of 3) at 48 kHz.
+// Writes n / 3 samples at 16 kHz and keeps the tail as history for next time.
+static int decimate(int16_t *in, int n, int16_t *out)
+{
+    int made = 0;
+    for (int i = 0; i < n; i += 3) {
+        const int16_t *p = in + i + 1;
+        float v = 0;
+        for (int k = 0; k < TAPS; k++) {
+            v += s_taps[k] * p[k];
+        }
+        out[made++] = (int16_t)lrintf(v);
+    }
+    memmove(in, in + n, TAPS * sizeof(int16_t));
+    return made;
+}
+
+// Today's file is kept open by the live task. Two open copies of one file would each
+// hold their own stale piece of it, so everything goes through here, under the lock.
+static int s_fd = -1;
+static char s_day[16];
+
+static int open_day(const char *day, bool create)
+{
+    char path[96];
+    snprintf(path, sizeof(path), SD_MOUNT_POINT "/rec/%s/" REC_SPEECH_FILE, day);
+    struct stat st;
+    bool fresh = stat(path, &st) != 0 || st.st_size != REC_SPEECH_BYTES;
+    if (fresh && !create) {
+        return -1;
+    }
+    int fd = open(path, O_RDWR | O_CREAT, 0664);           // fails until the recorder has made the day's folder
+    if (fd >= 0 && fresh) {
+        static const uint8_t zeros[512];
+        for (int left = REC_SPEECH_BYTES; left > 0; left -= sizeof(zeros)) {
+            write(fd, zeros, left < (int)sizeof(zeros) ? left : (int)sizeof(zeros));
+        }
+    }
+    return fd;
+}
+
+// Record one slot. `keep_open` is for the live task: the day it is writing stays open.
+static void put_slot(const char *day, int slot, int percent, bool keep_open)
+{
+    uint8_t v = 1 + (percent > 100 ? 100 : percent < 0 ? 0 : percent);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (keep_open && strcmp(day, s_day) != 0) {
+        if (s_fd >= 0) {
+            close(s_fd);
+        }
+        s_fd = open_day(day, true);
+        strlcpy(s_day, s_fd >= 0 ? day : "", sizeof(s_day));   // if it failed, try again at the next slot
+    }
+    bool shared = s_fd >= 0 && strcmp(day, s_day) == 0;
+    int fd = shared ? s_fd : open_day(day, true);
+    if (fd >= 0) {
+        lseek(fd, slot, SEEK_SET);
+        write(fd, &v, 1);
+        if (!shared) {
+            close(fd);
+        } else if (keep_open && slot % 6 == 5) {
+            fsync(fd);                                     // once a minute
+        }
+    }
+    xSemaphoreGive(s_lock);
+}
+
+bool speech_read_day(const char *day, uint8_t *out)
+{
+    memset(out, 0, REC_SPEECH_BYTES);
+    if (!s_lock) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool shared = s_fd >= 0 && strcmp(day, s_day) == 0;
+    int fd = shared ? s_fd : open_day(day, false);
+    bool ok = false;
+    if (fd >= 0) {
+        lseek(fd, 0, SEEK_SET);
+        ok = read(fd, out, REC_SPEECH_BYTES) == REC_SPEECH_BYTES;
+        if (!shared) {
+            close(fd);
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (!ok) {
+        memset(out, 0, REC_SPEECH_BYTES);
+    }
+    return ok;
+}
+
+static void note_slot(time_t when, int percent)
+{
+    struct tm tm;
+    char day[16];
+    localtime_r(&when, &tm);
+    strftime(day, sizeof(day), "%Y-%m-%d", &tm);
+    put_slot(day, (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) / 10, percent, true);
+}
+
+static model_iface_data_t *new_detector(const esp_vadn_iface_t **vn_out)
+{
+    srmodel_list_t *models = enhance_models();
+    char *name = models ? esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL) : NULL;
+    const esp_vadn_iface_t *vn = name ? esp_vadn_handle_from_name(name) : NULL;
+    size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    enhance_prefer_external(true);
+    model_iface_data_t *h = vn ? vn->create(name, VAD_MODE_0, 1, 96, 320) : NULL;
+    enhance_prefer_external(false);
+    if (h) {
+        ESP_LOGI(TAG, "a speech detector (%s) took %d KB of internal memory", name,
+                 (int)(before - heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) / 1024);
+    }
+    *vn_out = vn;
+    return h;
+}
+
+static void speech_task(void *arg)
+{
+    const esp_vadn_iface_t *vn;
+    model_iface_data_t *h = new_detector(&vn);
+    if (!h) {
+        // The model lives in its own flash partition, written over USB; a firmware
+        // update over Wi-Fi does not carry it.
+        ESP_LOGW(TAG, "RESULT speech marking is off: no speech model in the model partition");
+        vTaskDeleteWithCaps(NULL);
+    }
+    int chunk = vn->get_samp_chunksize(h);
+    int16_t *in = heap_caps_calloc(TAPS + BLOCK, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    int16_t *out = heap_caps_calloc(chunk + BLOCK / 3, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_audio = xStreamBufferCreateWithCaps(IN_RATE * 2, BLOCK * 2, MALLOC_CAP_SPIRAM);  // a second of audio, in external memory
+    if (!in || !out || !s_audio) {
+        ESP_LOGE(TAG, "speech marking is off: not enough memory");
+        vTaskDeleteWithCaps(NULL);
+    }
+    recorder_set_speech_sink(s_audio);
+    s_running = true;
+    ESP_LOGI(TAG, "RESULT speech marking is on (%d samples at a time)", chunk);
+
+    int have = 0;                                          // 16 kHz samples waiting for the detector
+    int heard = 0, spoken = 0;                             // samples listened to and called speech in this slot
+    time_t slot_time = 0;
+    for (;;) {
+        size_t got = 0;
+        while (got < BLOCK * 2) {
+            size_t r = xStreamBufferReceive(s_audio, (uint8_t *)(in + TAPS) + got, BLOCK * 2 - got, pdMS_TO_TICKS(2000));
+            if (r == 0) {
+                break;                                     // paused or stopped: nothing is arriving
+            }
+            got += r;
+        }
+        time_t now = time(NULL);
+        if (slot_time && now / 10 != slot_time / 10) {
+            if (heard >= MIN_HEARD && clock_is_synced()) {
+                note_slot(slot_time, 100 * spoken / heard);
+            }
+            heard = spoken = 0;
+        }
+        slot_time = now;
+        if (got < BLOCK * 2) {
+            have = 0;
+            vn->clean(h);
+            continue;
+        }
+        have += decimate(in, BLOCK, out + have);
+        while (have >= chunk) {
+            heard += chunk;
+            spoken += vn->detect(h, out) == VAD_SPEECH ? chunk : 0;
+            have -= chunk;
+            memmove(out, out + chunk, have * sizeof(int16_t));
+        }
+    }
+}
+
+// ---- marking recordings made earlier ----------------------------------------------------
+
+typedef struct {
+    char name[44];
+    int start;                           // seconds after midnight
+    int seconds;
+} scan_file_t;
+
+#define SCAN_FILES 200
+static struct {
+    volatile bool busy, cancel;
+    char day[16];
+    volatile int done, total;
+    char note[64];
+} s_scan;
+
+static int by_start(const void *a, const void *b)
+{
+    return ((const scan_file_t *)a)->start - ((const scan_file_t *)b)->start;
+}
+
+static void scan_task(void *arg)
+{
+    const esp_vadn_iface_t *vn = NULL;
+    model_iface_data_t *h = new_detector(&vn);
+    uint8_t *marks = heap_caps_malloc(REC_SPEECH_BYTES, MALLOC_CAP_SPIRAM);
+    scan_file_t *files = heap_caps_calloc(SCAN_FILES, sizeof(scan_file_t), MALLOC_CAP_SPIRAM);
+    uint8_t *raw = heap_caps_aligned_alloc(64, REC_BYTES_PER_SECOND, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    int16_t *in = heap_caps_calloc(TAPS + IN_RATE, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    int chunk = h ? vn->get_samp_chunksize(h) : 512;
+    int16_t *out = heap_caps_calloc(16000 + chunk, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    int n_files = 0;
+    if (!h || !marks || !files || !raw || !in || !out) {
+        strlcpy(s_scan.note, h ? "not enough memory" : "no speech model on this board", sizeof(s_scan.note));
+        goto done;
+    }
+    speech_read_day(s_scan.day, marks);
+
+    // The day's finished recordings, with when each starts and how long it runs. The one
+    // being recorded now is left to the live marking.
+    char dir[64], path[160];
+    snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/rec/%s", s_scan.day);
+    recorder_status_t r;
+    recorder_get_status(&r);
+    DIR *d = opendir(dir);
+    struct dirent *f;
+    while (d && (f = readdir(d)) != NULL && n_files < SCAN_FILES) {
+        size_t len = strlen(f->d_name);
+        int hh, mm, ss;
+        struct stat st;
+        if (len < 19 || len > 43 || strcmp(f->d_name + len - 4, ".wav") != 0 || f->d_name[8] != 'T' ||
+            sscanf(f->d_name + 9, "%2d%2d%2d", &hh, &mm, &ss) != 3) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "%s/%.43s", dir, f->d_name);
+        if (strcmp(path, r.current_file) == 0 || stat(path, &st) != 0 || st.st_size <= REC_WAV_HEADER) {
+            continue;
+        }
+        strlcpy(files[n_files].name, f->d_name, sizeof(files[n_files].name));
+        files[n_files].start = hh * 3600 + mm * 60 + ss;
+        files[n_files++].seconds = (st.st_size - REC_WAV_HEADER) / REC_BYTES_PER_SECOND;
+    }
+    if (d) {
+        closedir(d);
+    }
+    qsort(files, n_files, sizeof(scan_file_t), by_start);
+
+    // A slot is this file's to do if it has no mark yet and at least half of it lies in the file.
+#define OVERLAP(fl, slot) ((((slot) + 1) * 10 < (fl)->start + (fl)->seconds ? ((slot) + 1) * 10 : (fl)->start + (fl)->seconds) - \
+                           ((slot) * 10 > (fl)->start ? (slot) * 10 : (fl)->start))
+    int total = 0;
+    for (int i = 0; i < n_files; i++) {
+        for (int slot = files[i].start / 10; slot <= (files[i].start + files[i].seconds) / 10 && slot < REC_SPEECH_BYTES; slot++) {
+            total += !marks[slot] && OVERLAP(&files[i], slot) >= 5;
+        }
+    }
+    s_scan.total = total;
+    ESP_LOGW(TAG, "RESULT scanning %s for speech: %d recordings, %d unmarked 10-second pieces", s_scan.day, n_files, total);
+
+    int64_t t0 = esp_timer_get_time();
+    // Newest recording first: the recent ones are the ones most likely to be wanted.
+    for (int i = n_files - 1; i >= 0 && !s_scan.cancel && total; i--) {
+        scan_file_t *fl = &files[i];
+        snprintf(path, sizeof(path), "%s/%s", dir, fl->name);
+        int fd = -1, at = -1, have = 0;                    // `at`: the second of the day the detector has heard up to
+        for (int slot = fl->start / 10; slot <= (fl->start + fl->seconds) / 10 && slot < REC_SPEECH_BYTES && !s_scan.cancel; slot++) {
+            if (marks[slot] || OVERLAP(fl, slot) < 5) {
+                continue;
+            }
+            int begin = slot * 10 > fl->start ? slot * 10 : fl->start;
+            int end = begin + OVERLAP(fl, slot);
+            if (fd < 0 && (fd = open(path, O_RDONLY)) < 0) {
+                break;
+            }
+            if (at != begin) {
+                // Not carrying on from the piece before: start the detector afresh, a second early if possible.
+                at = begin > fl->start ? begin - 1 : begin;
+                vn->clean(h);
+                memset(in, 0, TAPS * sizeof(int16_t));
+                have = 0;
+                lseek(fd, REC_WAV_HEADER + (off_t)(at - fl->start) * REC_BYTES_PER_SECOND, SEEK_SET);
+            }
+            int heard = 0, spoken = 0;
+            bool ok = true;
+            for (; ok && at < end; at++) {
+                ok = read(fd, raw, REC_BYTES_PER_SECOND) == REC_BYTES_PER_SECOND;
+                const int16_t *st = (const int16_t *)raw;
+                for (int k = 0; ok && k < IN_RATE; k++) {
+                    in[TAPS + k] = st[k * 2];              // left microphone, as the live marking uses
+                }
+                have += ok ? decimate(in, IN_RATE, out + have) : 0;
+                int used = 0;
+                for (; have - used >= chunk; used += chunk) {
+                    bool speech = vn->detect(h, out + used) == VAD_SPEECH;
+                    if (at >= begin) {
+                        heard += chunk;
+                        spoken += speech ? chunk : 0;
+                    }
+                }
+                have -= used;
+                memmove(out, out + used, have * sizeof(int16_t));
+                vTaskDelay(pdMS_TO_TICKS(20));             // leave the card and the processor to others between seconds
+            }
+            if (!ok) {
+                at = -1;
+                continue;
+            }
+            put_slot(s_scan.day, slot, heard ? 100 * spoken / heard : 0, false);
+            marks[slot] = 1;
+            s_scan.done++;
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    snprintf(s_scan.note, sizeof(s_scan.note), s_scan.cancel ? "stopped" : "finished");
+    ESP_LOGW(TAG, "RESULT speech scan of %s %s: %d of %d pieces in %d s", s_scan.day, s_scan.note, s_scan.done, total,
+             (int)((esp_timer_get_time() - t0) / 1000000));
+done:
+    if (h) {
+        vn->destroy(h);
+    }
+    free(marks);
+    free(files);
+    free(raw);
+    free(in);
+    free(out);
+    s_scan.busy = false;
+    vTaskDeleteWithCaps(NULL);
+}
+
+esp_err_t speech_scan_start(const char *day)
+{
+    if (!s_running) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (s_scan.busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_scan.busy = true;
+    s_scan.cancel = false;
+    s_scan.done = s_scan.total = 0;
+    s_scan.note[0] = 0;
+    strlcpy(s_scan.day, day, sizeof(s_scan.day));
+    // Lowest priority of all the audio work, on the web side's processor.
+    if (xTaskCreatePinnedToCoreWithCaps(scan_task, "speechscan", 24 * 1024, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_scan.busy = false;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+void speech_scan_stop(void) { s_scan.cancel = true; }
+
+void speech_scan_status(bool *busy, const char **day, int *done, int *total, const char **note)
+{
+    *busy = s_scan.busy;
+    *day = s_scan.day;
+    *done = s_scan.done;
+    *total = s_scan.total;
+    *note = s_scan.note;
+}
+
+void speech_start(void)
+{
+    s_lock = xSemaphoreCreateMutex();
+    float sum = 0;
+    for (int i = 0; i < TAPS; i++) {
+        float x = i - (TAPS - 1) / 2.0f, fc = 7000.0f / IN_RATE;
+        float sinc = fabsf(x) < 1e-6f ? 2 * fc : sinf(2 * (float)M_PI * fc * x) / ((float)M_PI * x);
+        s_taps[i] = sinc * (0.54f - 0.46f * cosf(2 * (float)M_PI * i / (TAPS - 1)));
+        sum += s_taps[i];
+    }
+    for (int i = 0; i < TAPS; i++) {
+        s_taps[i] /= sum;
+    }
+    // Load the models here, on the caller's ordinary stack: reading flash is not
+    // allowed from a task whose stack is in external memory, as this one's is.
+    enhance_models();
+    // On the web side's processor, just above the web server (it needs about a seventh of
+    // that processor, and busy downloads would otherwise make it miss stretches), with
+    // its stack in external memory.
+    xTaskCreatePinnedToCoreWithCaps(speech_task, "speech", 24 * 1024, NULL, 6, NULL, 0, MALLOC_CAP_SPIRAM);
+}
