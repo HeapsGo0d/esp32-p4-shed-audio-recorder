@@ -147,7 +147,7 @@ details.more dd { margin: 0; }
     <h2>Recordings</h2>
     <div class="days" id="days"></div>
     <div class="card" id="tlcard" style="margin-top:10px">
-      <div class="tlhead"><span>Loudness through the day (tap to play from that time)</span><span id="tltext"></span></div>
+      <div class="tlhead"><span>Loudness through the day (tap to play from that time; a close-up appears in the player)</span><span id="tltext"></span></div>
       <canvas id="timeline" role="img" aria-label="Loudness through the day"></canvas>
       <div id="speechrow" hidden style="margin-top:8px">
         <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--speech);margin-right:4px"></span><span id="speechtext"></span>
@@ -201,6 +201,7 @@ details.more dd { margin: 0; }
       <div class="set">
         <h3>Recording hours</h3>
         <p>When switched on, the recorder only records between these times each day and is silent the rest. The end time can be past midnight.</p>
+        <p style="color:var(--muted);font-size:14px">The hours apply once the recorder knows the time. After a power cut it records regardless until it has reached the network and set its clock, usually a few seconds.</p>
         <div class="row">
           <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="schedon" style="width:20px;height:20px"> Only record from</label>
           <input id="schedstart" type="time" aria-label="Start time"> <span>to</span> <input id="schedend" type="time" aria-label="End time">
@@ -272,6 +273,11 @@ details.more dd { margin: 0; }
 <div id="player"><div>
   <small id="nowplaying"></small>
   <canvas id="zoom" role="img" aria-label="Loudness and speech through this recording"></canvas>
+  <div id="playopts" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:2px 0 6px">
+    <label for="rate">Speed <select id="rate"><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label>
+    <label id="sponlylabel"><input type="checkbox" id="sponly"> Speech only (skip the rest)</label>
+    <span id="playmsg" style="color:var(--muted)"></span>
+  </div>
   <audio id="audio" controls preload="none"></audio>
 </div></div>
 
@@ -587,6 +593,8 @@ async function refreshFiles() {
   $('tlcard').style.display = dated ? '' : 'none';
   const keepTicks = new Set([...document.querySelectorAll('#files input:checked')].map(c => c.value));
   dayFiles = dated ? files.map(f => ({ ...f, start: startOf(f.name) })) : [];
+  speechSummary();
+  refreshScan().catch(() => {});
   box.innerHTML = '';
   for (const f of files) {
     const url = `/rec/${day}/${f.name}`;
@@ -654,12 +662,9 @@ $('bulkdel').onclick = async () => {
 
 // ---- loudness through the day ----
 let tlData = null, dayMarks = [];
-async function refreshTimeline() {
-  if (!day || day === 'unsynced') { tlData = null; dayMarks = []; return; }
-  const [r, marks, sp] = await Promise.all([fetch('/api/levels?day=' + day), api('/api/marks?day=' + day).catch(() => []),
-    fetch('/api/speech?day=' + day).catch(() => null)]);
-  tlData = r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
-  speechData = sp && sp.ok ? new Uint8Array(await sp.arrayBuffer()) : null;
+// Work out the day's stretches of speech and what has not been checked, and say so.
+function speechSummary() {
+  if (!day || day === 'unsynced') return;
   // Stretches of speech: runs of 10-second slots with speech, joined across gaps of up to 30 seconds.
   speechRuns = [];
   let heardSlots = 0;
@@ -671,8 +676,15 @@ async function refreshTimeline() {
     last = i;
   }
   // Recorded pieces with no speech mark (made before marking existed, or while it was off).
+  // Counted from the recordings themselves as well as the loudness figures: audio
+  // recorded while the clock was unknown has no loudness figures but can still be scanned.
+  const have = new Uint8Array(8640);
+  if (tlData) for (let i = 0; i < 8640; i++) have[i] = tlData[i * 2] ? 1 : 0;
+  for (const f of dayFiles) if (!f.recording) {
+    for (let i = Math.ceil((f.start - 5) / 10); i * 10 + 5 <= f.start + f.seconds && i < 8640; i++) if (i >= 0) have[i] = 1;
+  }
   unmarked = 0;
-  if (tlData) for (let i = 0; i < 8640; i++) if (tlData[i * 2] && !(speechData && speechData[i])) unmarked++;
+  for (let i = 0; i < 8640; i++) if (have[i] && !(speechData && speechData[i])) unmarked++;
   $('speechrow').hidden = !heardSlots && !unmarked;
   const total = speechRuns.reduce((n, r) => n + r.end - r.start, 0), part = unmarked >= 6;
   $('speechtext').textContent = speechRuns.length
@@ -680,7 +692,20 @@ async function refreshTimeline() {
     : !heardSlots ? 'This day has not been checked for speech '
     : part ? 'No speech in the part checked so far ' : 'No speech heard on this day ';
   $('speechprev').disabled = $('speechnext').disabled = !speechRuns.length;
-  if (zoom && zoom.day === day) { zoom.levels = tlData; zoom.speech = speechData; }   // fresher marks for the recording in the player
+  if (zoom && zoom.day === day && tlData) { zoom.levels = tlData; zoom.speech = speechData; }   // fresher marks for the recording in the player
+}
+
+async function refreshTimeline() {
+  if (!day || day === 'unsynced') { tlData = speechData = tlDay = null; dayMarks = []; return; }
+  const [r, marks, sp] = await Promise.all([fetch('/api/levels?day=' + day), api('/api/marks?day=' + day).catch(() => []),
+    fetch('/api/speech?day=' + day).catch(() => null)]);
+  // A request that fails keeps the figures already on show for the same day, rather
+  // than blanking the chart (and the player's close-up) over one bad answer.
+  const same = tlDay === day;
+  if (r.ok) tlData = new Uint8Array(await r.arrayBuffer()); else if (!same) tlData = null;
+  if (sp && sp.ok) speechData = new Uint8Array(await sp.arrayBuffer()); else if (!same) speechData = null;
+  tlDay = day;
+  speechSummary();
   refreshScan().catch(() => {});
 
   dayMarks = marks;
@@ -715,14 +740,12 @@ async function drawEvents() {
 $('evt').addEventListener('toggle', () => { if ($('evt').open) drawEvents().catch(() => {}); });
 
 // Speech marking: a slot counts as speech when at least a tenth of it (about a second) was.
-let speechData = null, speechRuns = [];
+let speechData = null, speechRuns = [], tlDay = null;       // tlDay: the day tlData and speechData belong to
 const isSpeech = v => v >= 11;
 function speechJump(dir) {
   const now = secsOf($('tfrom').value), t = isNaN(now) ? (dir > 0 ? -1 : 86400) : now;
   const r = dir > 0 ? speechRuns.find(r => r.start > t + 5) : [...speechRuns].reverse().find(r => r.start < t - 5);
-  // Start a couple of seconds early, but not before the recording that holds it begins.
-  const f = r && dayFiles.find(f => f.start <= r.start && r.start < f.start + f.seconds);
-  if (r) playAt(Math.max(f ? f.start : r.start, r.start - 2));
+  if (r) goSpeech(r);
   else $('toolmsg').textContent = dir > 0 ? 'No later speech on this day.' : 'No earlier speech on this day.';
 }
 // Marking recordings made earlier takes about a quarter of their length.
@@ -856,15 +879,56 @@ $('zoom').onclick = e => {
   if (playing !== zoom.url) play(zoom.url, $('nowplaying').textContent, t); else { a.currentTime = t; a.play(); }
 };
 
+// Playback speed, remembered on this device.
+const rateNow = () => Number($('rate').value) || 1;
+$('rate').value = localStorage.getItem('rate') || '1';
+$('rate').onchange = () => { localStorage.setItem('rate', $('rate').value); const a = $('audio'); a.defaultPlaybackRate = a.playbackRate = rateNow(); };
+
+// Speech only: while a recording of the day on show is playing, anything outside the
+// marked stretches of speech is skipped, on into later recordings, until the day runs out.
+// Start a couple of seconds early, but inside a recording. Speech is marked in
+// 10-second pieces, so a stretch can begin a little before the recording that holds it.
+function goSpeech(r, notBefore) {
+  const from = Math.max(r.start - 2, notBefore || 0);
+  const f = dayFiles.filter(f => f.start < r.end && f.start + f.seconds > from).sort((a, b) => a.start - b.start)[0];
+  playAt(f ? Math.min(Math.max(from, f.start), f.start + f.seconds - 1) : from);
+}
+function speechOnlyTick() {
+  const a = $('audio');
+  if (!$('sponly').checked || !zoom || zoom.day !== day || playing !== zoom.url || a.paused || a.seeking) return;
+  const t = zoom.start + a.currentTime;
+  if (speechRuns.some(r => t >= r.start - 3 && t < r.end + 2)) return;
+  const next = speechRuns.find(r => r.start - 3 > t);
+  if (!next) { a.pause(); $('playmsg').textContent = 'No more speech on this day.'; return; }
+  $('playmsg').textContent = '';
+  if (next.start >= zoom.start && next.start < zoom.start + zoom.seconds - 1) a.currentTime = Math.max(0, next.start - 2 - zoom.start);
+  else goSpeech(next);
+}
+$('audio').addEventListener('timeupdate', speechOnlyTick);
+$('audio').addEventListener('ended', () => {
+  if (!$('sponly').checked || !zoom || zoom.day !== day) return;
+  const end = zoom.start + zoom.seconds, next = speechRuns.find(r => r.end > end + 1);   // carries on if speech runs across the join
+  if (next) goSpeech(next, end); else $('playmsg').textContent = 'No more speech on this day.';
+});
+$('sponly').onchange = () => {
+  $('playmsg').textContent = '';
+  if ($('sponly').checked && $('audio').paused && speechRuns.length) {
+    const t = zoom && zoom.day === day ? zoom.start + $('audio').currentTime : -1;
+    goSpeech(speechRuns.find(r => r.end > t) || speechRuns[0]);
+  }
+};
+
 function play(url, label, offset) {
   playing = url;
+  $('playmsg').textContent = '';
   setZoom(url);
   if (liveWs) stopLive();
   $('player').style.display = 'block';
   $('nowplaying').textContent = label;
   const a = $('audio');
   a.src = url;
-  if (offset) a.addEventListener('loadedmetadata', () => { a.currentTime = offset; }, { once: true });
+  a.defaultPlaybackRate = rateNow();                         // set before loading, or the new file starts at 1x
+  a.addEventListener('loadedmetadata', () => { if (offset) a.currentTime = offset; a.playbackRate = rateNow(); }, { once: true });
   a.play();
   refreshFiles();
 }

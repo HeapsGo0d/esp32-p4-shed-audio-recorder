@@ -1394,15 +1394,26 @@ static esp_err_t h_wifi_post(httpd_req_t *req)
 #define MARKS_PATH REC_ROOT "/marks.txt"
 
 
-// A power cut while a mark was being removed can leave only the rewritten list; put it in place.
-static void marks_recover(void)
+// A power cut (or a card fault) while a mark was being removed can leave only the
+// rewritten list; put it in place. False if the list cannot be trusted right now: the
+// rewritten copy may then be the only one, so nothing may write to either file.
+static bool marks_recover(void)
 {
     struct stat st;
-    if (stat(MARKS_PATH, &st) != 0 && errno == ENOENT && stat(MARKS_PATH ".new", &st) == 0) {
-        if (rename(MARKS_PATH ".new", MARKS_PATH) != 0) {
-            ESP_LOGE(TAG, "RESULT could not finish replacing the marks list (errno %d)", errno);
-        }
+    if (stat(MARKS_PATH, &st) == 0) {
+        return true;
     }
+    if (errno != ENOENT) {
+        return false;                                         // the card is not answering properly
+    }
+    if (stat(MARKS_PATH ".new", &st) != 0) {
+        return errno == ENOENT;                               // no list yet: fine
+    }
+    if (rename(MARKS_PATH ".new", MARKS_PATH) != 0) {
+        ESP_LOGE(TAG, "RESULT could not finish replacing the marks list (errno %d)", errno);
+        return false;
+    }
+    return true;
 }
 
 // POST /api/mark with an optional note as the body: remember this moment and protect its recording.
@@ -1414,8 +1425,10 @@ static esp_err_t h_mark(httpd_req_t *req)
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
         httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
         long long target = atoll(v);
-        marks_recover();
-        FILE *in = fopen(MARKS_PATH, "r"), *out = fopen(MARKS_PATH ".new", "w");
+        if (!marks_recover()) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card is not answering properly; nothing was changed");
+        }
+        FILE *in = fopen(MARKS_PATH, "r"), *out = in ? fopen(MARKS_PATH ".new", "w") : NULL;
         char line[160];
         bool ok = in && out;
         while (ok && fgets(line, sizeof(line), in)) {
@@ -1496,7 +1509,9 @@ static esp_err_t h_mark(httpd_req_t *req)
             }
         }
     }
-    marks_recover();
+    if (!marks_recover()) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "the card is not answering properly; mark not saved");
+    }
     FILE *f = fopen(MARKS_PATH, "a");
     bool saved = f && fprintf(f, "%lld\t%s\n", (long long)time(NULL) - ago, note) > 0;
     saved = saved && fflush(f) == 0 && fsync(fileno(f)) == 0;
@@ -1520,6 +1535,7 @@ static esp_err_t h_marks(httpd_req_t *req)
     }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr_chunk(req, "[");
+    marks_recover();
     FILE *f = fopen(MARKS_PATH, "r");
     char line[160];
     bool first = true;

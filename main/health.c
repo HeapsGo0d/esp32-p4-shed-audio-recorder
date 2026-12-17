@@ -116,13 +116,12 @@ static void health_task(void *arg)
                 s_watch.attempts++;
                 s_watch.stuck_s = stuck_s;
                 s_watch.fired = 1;
-                event_notef("nothing saved to the card for %d s: restarting (attempt %u)", stuck_s, (unsigned)s_watch.attempts);
-                events_flush();
+                // No history entry here: writing one means waiting on the very card that
+                // has stopped answering. The next start-up notes why it restarted.
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
             }
         }
-        events_flush();
         speech_housekeeping();
         if (s_alloc_fails != fails_logged) {
             fails_logged = s_alloc_fails;

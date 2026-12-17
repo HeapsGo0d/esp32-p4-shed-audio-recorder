@@ -253,9 +253,27 @@ static bool finalize_partial(const char *path, uint32_t data_bytes)
     }
     ESP_LOGW(TAG, "RESULT repaired %s: kept %.1f s of audio", path,
              (double)data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
-    event_notef("repaired a recording cut short by the restart: kept %.0f s",
-                (double)data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
     return true;
+}
+
+// Close off a recording that stops early (a pause, or a write the card refused) and
+// tell the journal. If its header cannot be put right now, the journal keeps saying the
+// file is unfinished, so the next start-up has another go.
+static void close_early(const char *path, uint32_t data_bytes, int64_t start_wall_s)
+{
+    bool fixed = false;
+    for (int attempt = 0; attempt < 3 && !fixed; attempt++) {
+        if (attempt) {
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
+        fixed = finalize_partial(path, data_bytes);
+    }
+    if (!fixed) {
+        storage_failed("could not close a recording properly; it will be repaired at the next start");
+        ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
+                 path, (unsigned)data_bytes, WAV_HEADER);
+    }
+    journal_write(!fixed, path, data_bytes, start_wall_s);
 }
 
 // ---- naming -----------------------------------------------------------------
@@ -285,22 +303,35 @@ static bool dated_path(time_t t, char *out, size_t len)
 // Rename a recording, taking its "protected" marker with it.
 static int rename_recording(const char *from, const char *to)
 {
-    // A protected recording's marker goes first, so the recording is never without
-    // one under either name. If the marker will not move, nor does the recording: the
-    // caller tries again later.
+    // A protected recording gets a second marker under its new name before it moves,
+    // and loses the old one only afterwards. Whatever fails or loses power part-way,
+    // the recording has a marker under the name it has at that moment; the worst left
+    // behind is a marker with no recording, which protects nothing and harms nothing.
     char keep_from[112], keep_to[112];
     struct stat st;
     snprintf(keep_from, sizeof(keep_from), "%s.keep", from);
     snprintf(keep_to, sizeof(keep_to), "%s.keep", to);
-    bool moved = rename(keep_from, keep_to) == 0;
-    if (!moved && (stat(keep_from, &st) == 0 || errno != ENOENT)) {
-        return -1;                                            // protected (or cannot tell), and the marker is stuck
+    bool is_protected = stat(keep_from, &st) == 0;
+    if (!is_protected && errno != ENOENT) {
+        return -1;                                            // cannot tell: leave it where it is for now
+    }
+    if (is_protected) {
+        int fd = open(keep_to, O_WRONLY | O_CREAT, 0664);
+        bool ok = fd >= 0 && fsync(fd) == 0;
+        ok = (fd < 0 || close(fd) == 0) && ok;
+        if (!ok) {
+            unlink(keep_to);
+            return -1;
+        }
     }
     if (TEST_FAILS(s_fail_rename) || rename(from, to) != 0) {
-        if (moved) {
-            rename(keep_to, keep_from);
+        if (is_protected) {
+            unlink(keep_to);
         }
         return -1;
+    }
+    if (is_protected) {
+        unlink(keep_from);
     }
     return 0;
 }
@@ -352,6 +383,10 @@ static void recover(void)
                 vTaskDelay(pdMS_TO_TICKS(500));
             }
             repaired = finalize_partial(j.path, j.data_bytes);
+        }
+        if (repaired && j.data_bytes >= AUDIO_BYTES_PER_FRAME) {
+            event_notef("repaired the recording cut short by the restart: kept %.0f s",
+                        (double)j.data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
         }
         if (!repaired) {
             storage_failed("could not repair the recording interrupted by the last power cut");
@@ -866,8 +901,7 @@ static void writer_task(void *arg)
                     fsync(fd);
                     close(fd);
                     fd = -1;
-                    finalize_partial(path, in_file);
-                    journal_write(false, path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
+                    close_early(path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
                     if (unsynced_name && in_file >= AUDIO_BYTES_PER_FRAME && s_n_pending < MAX_PENDING) {
                         strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
                         s_pending[s_n_pending++].start_us = file_start_us;
@@ -917,8 +951,7 @@ static void writer_task(void *arg)
             s_st.unsaved_frames += (want - done) / AUDIO_BYTES_PER_FRAME;
             close(fd);
             fd = -1;
-            finalize_partial(path, in_file);
-            journal_write(false, path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
+            close_early(path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
             if (unsynced_name && in_file >= AUDIO_BYTES_PER_FRAME && s_n_pending < MAX_PENDING) {
                 strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
                 s_pending[s_n_pending++].start_us = file_start_us;

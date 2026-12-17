@@ -72,7 +72,9 @@ speech). Audio is marked as it is recorded. For recordings made before that (or 
 marking was off) the chart offers "Look for speech in them", a scan of that day's unmarked
 pieces, newest first, taking about a quarter of their length; it can be stopped and keeps
 what it has done. Playing a recording also shows a close-up of its 15 minutes with the
-same marks; tap it to move within the recording.
+same marks; tap it to move within the recording. The player has a speed setting (up to
+3x, remembered on the device) and "Speech only", which skips everything outside the
+marked stretches and carries on into later recordings until the day's speech runs out.
 
 The detector and the enhancement models live in the `model` flash partition, which is
 written when flashing over USB. A firmware update over Wi-Fi does not carry it; without it
@@ -109,8 +111,10 @@ These behaviours are written but have not been exercised on the hardware:
 - A successful password change from the page (refusals are tested).
 - Marks and protection markers surviving a power cut at the moment they are written.
 - The recording watchdog's 15-minute and 6-hour steps (the 3 and 5 minute steps, and the count clearing after ten healthy minutes, are tested).
-- Protection following a recording through a rename when the marker cannot be moved (the recording now stays put and is retried; needs a failure injected on an undated recording).
-- The Recent events list and the reworded speech summary have not been seen in a browser.
+- Protection following a recording through a rename (a second marker is made under the new name before the move; needs a protected, undated recording and an injected failure).
+- The marks list refusing changes when its recovery fails, and a recording that could not be closed properly at a pause or failed write being repaired at the next start (both need card faults injected).
+- The event history under a failing card (it has its own task so that it cannot hold up the watchdog).
+- The page is tested in a headless desktop browser against replayed answers from the board (speech navigation, speed, speech only, day switching, a failed refresh, Recent events). It has not been tested this way on a phone, nor with real audio through the speech-only skipping.
 - Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.
 - Retention on a full card, including a card full of protected recordings.
 - A download that stalls, retries for 30 seconds and then gives up.
@@ -134,10 +138,8 @@ date. A restart without a power cut keeps the time. While the clock is unknown:
 - **A timed pause stays paused** until the time is known, then ends when it should. A
   new timed pause cannot be started; "pause until resumed" still works.
 - **No loudness or speech marks** are kept for that audio, since both are filed by time
-  of day, and the loudness chart stays empty for that stretch. A speech scan can fill
-  in the speech marks once the files are renamed, but the page offers its scan button
-  only for stretches that have loudness figures, so for now such a scan has to be asked
-  for directly (`POST /api/speechscan?day=...`). To be fixed in the page.
+  of day, and the loudness chart stays empty for that stretch. Once the files are
+  renamed, the page offers a speech scan for them like any other unmarked recording.
 - **Marks cannot be added**, as a mark is a moment in time.
 - **Events are still noted.** If the time arrives within ten minutes they are written
   with their real times; otherwise they are written as "no clock" with the time since

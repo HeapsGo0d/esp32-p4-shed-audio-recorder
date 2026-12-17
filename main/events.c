@@ -13,6 +13,9 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #define LOG_FILE    SD_MOUNT_POINT "/events.log"
 #define LOG_OLD     SD_MOUNT_POINT "/events.old"
@@ -29,11 +32,50 @@ typedef struct {
 
 static event_t *s_ring;
 static unsigned s_count;                 // events ever noted; the newest is s_ring[(s_count - 1) % RING]
-static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;   // the ring itself: held for moments only
+static SemaphoreHandle_t s_file_lock;    // the file and the copy below: one writer or reader at a time
+typedef struct { unsigned n; event_t e; } copy_t;
+static copy_t *s_copy;                   // unwritten events, copied out so the card is never touched under s_lock
+
+// Its own task, so that a card that has stopped answering can hold up nothing else:
+// above all not the health task, whose watchdog exists for exactly that case.
+static void events_task(void *arg)
+{
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        events_flush();
+    }
+}
 
 void events_start(void)
 {
-    s_ring = heap_caps_calloc(RING, sizeof(event_t), MALLOC_CAP_SPIRAM);
+    s_file_lock = xSemaphoreCreateMutex();
+    s_copy = heap_caps_calloc(RING, sizeof(copy_t), MALLOC_CAP_SPIRAM);
+    event_t *ring = heap_caps_calloc(RING, sizeof(event_t), MALLOC_CAP_SPIRAM);
+    if (!s_file_lock || !s_copy || !ring) {
+        return;                                            // no history; everything else carries on
+    }
+    s_ring = ring;
+    xTaskCreatePinnedToCoreWithCaps(events_task, "events", 6144, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM);
+}
+
+// Copy out the events not yet on the card. With due_only, leaves out those still
+// waiting for the clock. Call with s_file_lock held.
+static int copy_unwritten(bool due_only)
+{
+    int64_t now = esp_timer_get_time();
+    bool synced = clock_is_synced();
+    int n = 0;
+    portENTER_CRITICAL(&s_lock);
+    for (unsigned i = s_count > RING ? s_count - RING : 0; i < s_count; i++) {
+        const event_t *e = &s_ring[i % RING];
+        if (!e->written && !(due_only && !synced && now - e->us < NO_CLOCK_US)) {
+            s_copy[n].n = i;
+            s_copy[n++].e = *e;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return n;
 }
 
 void event_note(const char *text)
@@ -80,45 +122,51 @@ static void stamp(const event_t *e, char *out, size_t len)
 
 void events_flush(void)
 {
-    if (!s_ring) {
+    // A flush already under way will do; so will the next one if the card is slow.
+    if (!s_ring || xSemaphoreTake(s_file_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
         return;
     }
-    int64_t now = esp_timer_get_time();
-    unsigned first = s_count > RING ? s_count - RING : 0;
-    int fd = -1;
-    for (unsigned i = first; i < s_count; i++) {
-        event_t *e = &s_ring[i % RING];
-        if (e->written || (!clock_is_synced() && now - e->us < NO_CLOCK_US)) {
-            continue;
+    int n = copy_unwritten(true);
+    if (n) {
+        struct stat st;
+        if (stat(LOG_FILE, &st) == 0 && st.st_size > LOG_MAX) {
+            unlink(LOG_OLD);
+            rename(LOG_FILE, LOG_OLD);
         }
-        if (fd < 0) {
-            struct stat st;
-            if (stat(LOG_FILE, &st) == 0 && st.st_size > LOG_MAX) {
-                unlink(LOG_OLD);
-                rename(LOG_FILE, LOG_OLD);
+        int fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CREAT, 0664);
+        bool ok = fd >= 0;                                 // no card, or it is failing: they wait for next time
+        for (int k = 0; ok && k < n; k++) {
+            char line[140], when[44];
+            stamp(&s_copy[k].e, when, sizeof(when));
+            int len = snprintf(line, sizeof(line), "%s\t%s\n", when, s_copy[k].e.text);
+            ok = write(fd, line, len) == len;
+        }
+        if (fd >= 0) {
+            ok = fsync(fd) == 0 && ok;
+            ok = close(fd) == 0 && ok;
+        }
+        if (ok) {
+            // Only now are they counted as written, and only if the ring has not moved on.
+            portENTER_CRITICAL(&s_lock);
+            for (int k = 0; k < n; k++) {
+                event_t *e = &s_ring[s_copy[k].n % RING];
+                if (s_count - s_copy[k].n <= RING && e->us == s_copy[k].e.us) {
+                    e->written = true;
+                }
             }
-            fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CREAT, 0664);
-            if (fd < 0) {
-                return;                                    // no card, or it is failing: keep them for next time
-            }
+            portEXIT_CRITICAL(&s_lock);
         }
-        char line[140], when[44];
-        stamp(e, when, sizeof(when));
-        int n = snprintf(line, sizeof(line), "%s\t%s\n", when, e->text);
-        if (write(fd, line, n) != n) {
-            break;
-        }
-        e->written = true;
     }
-    if (fd >= 0) {
-        close(fd);
-    }
+    xSemaphoreGive(s_file_lock);
 }
 
 size_t events_recent(char *out, size_t len)
 {
     size_t n = 0;
     out[0] = 0;
+    if (!s_ring || xSemaphoreTake(s_file_lock, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        return 0;
+    }
     // The end of the file, from the first whole line.
     int fd = open(LOG_FILE, O_RDONLY);
     if (fd >= 0) {
@@ -138,14 +186,12 @@ size_t events_recent(char *out, size_t len)
         }
         close(fd);
     }
-    for (unsigned i = s_ring && s_count > RING ? s_count - RING : 0; s_ring && i < s_count; i++) {
-        event_t *e = &s_ring[i % RING];
+    int waiting = copy_unwritten(false);
+    for (int k = 0; k < waiting && n + 140 <= len; k++) {
         char when[44];
-        if (e->written || n + 140 > len) {
-            continue;
-        }
-        stamp(e, when, sizeof(when));
-        n += snprintf(out + n, len - n, "%s\t%s\n", when, e->text);
+        stamp(&s_copy[k].e, when, sizeof(when));
+        n += snprintf(out + n, len - n, "%s\t%s\n", when, s_copy[k].e.text);
     }
+    xSemaphoreGive(s_file_lock);
     return n;
 }

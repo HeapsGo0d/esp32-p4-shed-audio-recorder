@@ -39,6 +39,7 @@ bool speech_running(void) { return s_running; }
 
 static float s_taps[TAPS];                                // low-pass at 7 kHz before dropping to 16 kHz
 static SemaphoreHandle_t s_lock;                          // guards the marks files: the live task and a scan both write them
+static SemaphoreHandle_t s_scan_lock;             // starting a scan, and forgetting one that has ended
 
 // `in` holds TAPS samples of history then `n` new ones (a multiple of 3) at 48 kHz.
 // Writes n / 3 samples at 16 kHz and keeps the tail as history for next time.
@@ -378,10 +379,15 @@ esp_err_t speech_scan_start(const char *day)
     if (!s_running) {
         return ESP_ERR_NOT_SUPPORTED;
     }
+    // Under the same lock as speech_housekeeping, so that the tidy-up after the scan
+    // before this one cannot wipe the note of this one.
+    xSemaphoreTake(s_scan_lock, portMAX_DELAY);
     if (s_scan.busy) {
+        xSemaphoreGive(s_scan_lock);
         return ESP_ERR_INVALID_STATE;
     }
     s_scan.busy = true;
+    s_scan.ended = false;
     s_scan.cancel = false;
     s_scan.done = s_scan.total = 0;
     s_scan.note[0] = 0;
@@ -394,11 +400,14 @@ esp_err_t speech_scan_start(const char *day)
         nvs_close(nvs);
     }
     // Lowest priority of all the audio work, on the web side's processor.
+    esp_err_t err = ESP_OK;
     if (xTaskCreatePinnedToCoreWithCaps(scan_task, "speechscan", 24 * 1024, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_scan.ended = true;                               // nothing to carry on with after a restart
         s_scan.busy = false;
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
     }
-    return ESP_OK;
+    xSemaphoreGive(s_scan_lock);
+    return err;
 }
 
 void speech_scan_stop(void) { s_scan.cancel = true; }
@@ -410,7 +419,11 @@ void speech_housekeeping(void)
 {
     static bool resumed;
     nvs_handle_t nvs;
-    if (s_scan.ended) {
+    if (!s_scan_lock) {
+        return;
+    }
+    xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+    if (s_scan.ended && !s_scan.busy) {                    // not if another scan has started since
         s_scan.ended = false;
         if (nvs_open("speech", NVS_READWRITE, &nvs) == ESP_OK) {
             nvs_erase_key(nvs, "scan");
@@ -418,6 +431,7 @@ void speech_housekeeping(void)
             nvs_close(nvs);
         }
     }
+    xSemaphoreGive(s_scan_lock);
     if (!resumed && s_running && esp_timer_get_time() > 60 * 1000000LL) {
         resumed = true;
         char day[16] = "";
@@ -444,6 +458,7 @@ void speech_scan_status(bool *busy, const char **day, int *done, int *total, con
 void speech_start(void)
 {
     s_lock = xSemaphoreCreateMutex();
+    s_scan_lock = xSemaphoreCreateMutex();
     float sum = 0;
     for (int i = 0; i < TAPS; i++) {
         float x = i - (TAPS - 1) / 2.0f, fc = 7000.0f / IN_RATE;
