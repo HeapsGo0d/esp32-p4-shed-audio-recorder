@@ -115,6 +115,37 @@ These behaviours are written but have not been exercised on the hardware:
 - Retention on a full card, including a card full of protected recordings.
 - A download that stalls, retries for 30 seconds and then gives up.
 
+## When the clock is unknown
+
+The board has no battery clock. From power-up until it reaches a time server over Wi-Fi
+(usually a few seconds, but indefinitely if Wi-Fi is down) it does not know the time or
+date. A restart without a power cut keeps the time. While the clock is unknown:
+
+- **Recording carries on.** Files go to `rec/unsynced/` named by start-up count and
+  sequence (`b0214_0001.wav`). Once the time is known they are renamed to their proper
+  date and time and moved to that day's folder; a rename that fails is retried each
+  minute. Files left undated when power is lost stay in `unsynced` (shown as their own
+  "day" on the page), because the next start-up cannot tell when they were made.
+- **Recording hours are ignored: it records regardless.** This is deliberate. Missing
+  audio that was wanted is worse than keeping audio outside the chosen hours, so the
+  hours only take effect once the time is known. If recording outside the chosen hours
+  must never happen, this is the behaviour to change (`recorder.c`, where the schedule
+  is checked).
+- **A timed pause stays paused** until the time is known, then ends when it should. A
+  new timed pause cannot be started; "pause until resumed" still works.
+- **No loudness or speech marks** are kept for that audio, since both are filed by time
+  of day, and the loudness chart stays empty for that stretch. A speech scan can fill
+  in the speech marks once the files are renamed, but the page offers its scan button
+  only for stretches that have loudness figures, so for now such a scan has to be asked
+  for directly (`POST /api/speechscan?day=...`). To be fixed in the page.
+- **Marks cannot be added**, as a mark is a moment in time.
+- **Events are still noted.** If the time arrives within ten minutes they are written
+  with their real times; otherwise they are written as "no clock" with the time since
+  start-up.
+
+A battery-backed clock module (DS3231) would remove all of this and is the planned fix
+if the shed's Wi-Fi proves unreliable.
+
 The time zone is fixed to Adelaide (`ACST-9:30ACDT`, in `main/clock.c`); change it there for anywhere else.
 
 ## Layout
