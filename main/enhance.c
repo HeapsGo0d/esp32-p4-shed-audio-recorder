@@ -235,7 +235,7 @@ static void scale(int16_t *x, int n, float gain)
 }
 
 // Save a version at the common level. Returns the gain applied in dB.
-static float save(const char *set, const char *name, const int16_t *x, int n)
+static bool save(const char *set, const char *name, const int16_t *x, int n, float *gain_db)
 {
     int level = loud_level(x, n), full = 0;
     for (int i = SETTLE; i < n; i++) {
@@ -252,29 +252,40 @@ static float save(const char *set, const char *name, const int16_t *x, int n)
     FILE *f = fopen(path, "wb");
     if (!f) {
         ESP_LOGE(TAG, "could not create %s (errno %d)", path, errno);
-        return 0;
+        return false;
     }
     uint32_t bytes = n * 2, v32;
     uint16_t v16;
-    fwrite("RIFF", 1, 4, f); v32 = 36 + bytes; fwrite(&v32, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f);
-    v32 = 16; fwrite(&v32, 4, 1, f); v16 = 1; fwrite(&v16, 2, 1, f); fwrite(&v16, 2, 1, f);
-    v32 = OUT_RATE; fwrite(&v32, 4, 1, f); v32 = OUT_RATE * 2; fwrite(&v32, 4, 1, f);
-    v16 = 2; fwrite(&v16, 2, 1, f); v16 = 16; fwrite(&v16, 2, 1, f);
-    fwrite("data", 1, 4, f); fwrite(&bytes, 4, 1, f);
+    uint8_t head[44] = "RIFF....WAVEfmt ";
+    v32 = 36 + bytes; memcpy(head + 4, &v32, 4);
+    v32 = 16; memcpy(head + 16, &v32, 4);
+    v16 = 1; memcpy(head + 20, &v16, 2); memcpy(head + 22, &v16, 2);
+    v32 = OUT_RATE; memcpy(head + 24, &v32, 4);
+    v32 = OUT_RATE * 2; memcpy(head + 28, &v32, 4);
+    v16 = 2; memcpy(head + 32, &v16, 2);
+    v16 = 16; memcpy(head + 34, &v16, 2);
+    memcpy(head + 36, "data", 4); memcpy(head + 40, &bytes, 4);
+    bool ok = fwrite(head, 1, sizeof(head), f) == sizeof(head);
     int16_t block[1024];
-    for (int i = 0; i < n; i += 1024) {
+    for (int i = 0; ok && i < n; i += 1024) {
         int m = n - i < 1024 ? n - i : 1024;
         for (int k = 0; k < m; k++) {
             float v = x[i + k] * gain * (i + k < SETTLE ? (float)(i + k) / SETTLE : 1.0f);
             block[k] = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)lrintf(v);
         }
-        fwrite(block, 2, m, f);
+        ok = fwrite(block, 2, m, f) == (size_t)m;
         if ((i & 0xffff) == 0) {
             vTaskDelay(1);
         }
     }
-    fclose(f);
-    return 20 * log10f(gain);
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        // A full or failing card: better no file than a cut-off one offered as whole.
+        ESP_LOGE(TAG, "could not write all of %s (errno %d)", path, errno);
+        unlink(path);
+    }
+    *gain_db = 20 * log10f(gain);
+    return ok;
 }
 
 // ---- the versions ------------------------------------------------------------------------
@@ -485,9 +496,10 @@ static void run(void *arg)
         int64_t t0 = esp_timer_get_time(); \
         bool made = (expr); \
         float secs = (esp_timer_get_time() - t0) / 1e6f; \
-        float gain = made ? save(s_job.set, file, a, n) : 0; \
-        snprintf(note, sizeof(note), "%s\t%s\ttook %.0f s\tgain %+.0f dB", file, \
-                 made ? label : "not available", secs, gain); \
+        float gain = 0; \
+        bool saved = made && save(s_job.set, file, a, n, &gain); \
+        snprintf(note, sizeof(note), "%s\t%s\ttook %.0f s (%.2f of real time)\tgain %+.0f dB", file, \
+                 saved ? label : made ? "could not be saved to the card" : "not available", secs, secs / seconds, gain); \
         ESP_LOGW(TAG, "RESULT %s", note); \
         if (info) { fprintf(info, "%s\n", note); } \
     } while (0)

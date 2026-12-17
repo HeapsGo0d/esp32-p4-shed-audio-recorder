@@ -1,3 +1,4 @@
+#include "health.h"
 #include "stress.h"
 #include "board.h"
 #include "net.h"
@@ -86,6 +87,10 @@ static esp_err_t h_fail(httpd_req_t *req)
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         httpd_query_key_value(q, "kind", kind, sizeof(kind));
         httpd_query_key_value(q, "count", count, sizeof(count));
+    }
+    if (kind[0] == 'd') {                                     // pretend the watchdog has acted this many times
+        health_test_set_attempts(atoi(count));
+        return httpd_resp_sendstr(req, "watchdog count set\n");
     }
     if (!kind[0] || !strchr("wiusr", kind[0])) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "kind is w, i, u, s or r");

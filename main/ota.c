@@ -1,3 +1,4 @@
+#include "events.h"
 #include "ota.h"
 #include "recorder.h"
 #include "web.h"
@@ -104,6 +105,8 @@ static esp_err_t h_update(httpd_req_t *req)
         return fail(req, 0, "the firmware file is damaged or for a different chip");
     }
     ESP_LOGW(TAG, "RESULT update written, restarting into it");
+    event_note("firmware update received over Wi-Fi; restarting into it");
+    events_flush();
     xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -138,6 +141,8 @@ static void confirm_task(void *arg)
     // new firmware is the likeliest cause, and going back is the only cure.
     if (!card_mounted && card_worked_before()) {
         ESP_LOGE(TAG, "RESULT new firmware cannot use the card: going back to the previous one");
+        event_note("new firmware could not use the card: going back to the previous one");
+        events_flush();
         esp_ota_mark_app_invalid_rollback_and_reboot();
     }
     recorder_status_t r;
@@ -146,6 +151,8 @@ static void confirm_task(void *arg)
     // record to. Wi-Fi is not required, so a router outage cannot undo an update.
     if (card_mounted && (!r.running || r.write_errors || (r.files_started == 0 && !r.paused))) {
         ESP_LOGE(TAG, "RESULT new firmware is not recording: going back to the previous one");
+        event_note("new firmware was not recording: going back to the previous one");
+        events_flush();
         esp_ota_mark_app_invalid_rollback_and_reboot();
     }
     ESP_LOGI(TAG, "RESULT firmware confirmed good");

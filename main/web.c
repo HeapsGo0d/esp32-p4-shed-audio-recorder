@@ -15,6 +15,7 @@
 #include "health.h"
 #include "enhance.h"
 #include "speech.h"
+#include "events.h"
 #include "esp_https_server.h"
 #include "recorder.h"
 #include "stress.h"
@@ -244,6 +245,7 @@ static esp_err_t h_password(httpd_req_t *req)
     hash_password(fresh, s_auth.salt, s_auth.hash);
     memset(s_auth.sessions, 0, sizeof(s_auth.sessions));
     ESP_LOGW(TAG, "web password changed");
+    event_note("page password changed");
     return start_session(req);                                // saves the new password and session together
 }
 
@@ -288,7 +290,7 @@ static esp_err_t h_index(httpd_req_t *req)
 
 // ---- status -------------------------------------------------------------------
 
-static const char *restart_reason(void);
+
 
 static esp_err_t h_status(httpd_req_t *req)
 {
@@ -331,7 +333,7 @@ static esp_err_t h_status(httpd_req_t *req)
         (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
         (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
-        ota_build(), restart_reason(), hl.free_kb, hl.min_free_kb, hl.internal_free_kb, hl.internal_min_kb, hl.internal_block_kb, hl.alloc_fails,
+        ota_build(), web_restart_reason(), hl.free_kb, hl.min_free_kb, hl.internal_free_kb, hl.internal_min_kb, hl.internal_block_kb, hl.alloc_fails,
         (unsigned)r.overrun_frames, (unsigned)r.unsaved_frames, fault,
         r.last_fault[0] ? (int)((esp_timer_get_time() - r.last_fault_us) / 1000000) : -1,
         hl.temp_c, hl.temp_max_c, hl.cpu_pct[0], hl.cpu_pct[1]);
@@ -342,7 +344,7 @@ static esp_err_t h_status(httpd_req_t *req)
 }
 
 // Why the recorder last started, in plain words.
-static const char *restart_reason(void)
+const char *web_restart_reason(void)
 {
     if (health_restart_note()) {
         return health_restart_note();
@@ -663,6 +665,42 @@ static esp_err_t h_speech(httpd_req_t *req)
     return err;
 }
 
+// GET /api/events -> the recent history, newest first: [{"t":"2026-12-17 12:27:30","e":"Wi-Fi connection lost"},...]
+static esp_err_t h_events(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    const size_t cap = 6000;
+    char *text = malloc(cap), item[420], esc[200];
+    if (!text) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    size_t n = events_recent(text, cap);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr_chunk(req, "[");
+    bool first = true;
+    while (n > 0) {
+        // Take lines off the end, so the newest comes first.
+        text[--n] = 0;                                        // the newline that ends the last line
+        char *line = n ? memrchr(text, '\n', n) : NULL;
+        line = line ? line + 1 : text;
+        char *tab = strchr(line, '\t');
+        if (tab) {
+            *tab = 0;
+            int len = snprintf(item, sizeof(item), "%s{\"t\":\"", first ? "" : ",");
+            json_str(item + len, 60, line);
+            len += strlen(item + len);
+            json_str(esc, sizeof(esc), tab + 1);
+            snprintf(item + len, sizeof(item) - len, "\",\"e\":\"%s\"}", esc);
+            httpd_resp_sendstr_chunk(req, item);
+            first = false;
+        }
+        n = line - text;
+    }
+    free(text);
+    httpd_resp_sendstr_chunk(req, "]");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
 // GET /api/speechscan                 -> whether a scan of earlier recordings is running, and how far it is
 // POST /api/speechscan?day=2026-12-15 -> mark that day's recordings that have no speech marks yet
 // POST /api/speechscan?stop=1         -> stop the scan (what it has done is kept)
@@ -696,8 +734,9 @@ static esp_err_t h_scan(httpd_req_t *req)
     int done, total;
     speech_scan_status(&busy, &sday, &done, &total, &note);
     json_str(esc, sizeof(esc), note);
-    snprintf(out, sizeof(out), "{\"available\":%s,\"busy\":%s,\"day\":\"%s\",\"done\":%d,\"total\":%d,\"note\":\"%s\"}",
-             speech_running() ? "true" : "false", busy ? "true" : "false", sday, done, total, esc);
+    snprintf(out, sizeof(out), "{\"available\":%s,\"busy\":%s,\"day\":\"%s\",\"done\":%d,\"total\":%d,\"note\":\"%s\",\"missed_s\":%u}",
+             speech_running() ? "true" : "false", busy ? "true" : "false", sday, done, total, esc,
+             (unsigned)(recorder_speech_missed_ms() / 1000));
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, out);
 }
@@ -1360,7 +1399,9 @@ static void marks_recover(void)
 {
     struct stat st;
     if (stat(MARKS_PATH, &st) != 0 && errno == ENOENT && stat(MARKS_PATH ".new", &st) == 0) {
-        rename(MARKS_PATH ".new", MARKS_PATH);
+        if (rename(MARKS_PATH ".new", MARKS_PATH) != 0) {
+            ESP_LOGE(TAG, "RESULT could not finish replacing the marks list (errno %d)", errno);
+        }
     }
 }
 
@@ -1383,6 +1424,7 @@ static esp_err_t h_mark(httpd_req_t *req)
             }
         }
         if (in) {
+            ok = ok && !ferror(in);                           // a read that failed part-way is not the end of the list
             fclose(in);
         }
         if (out) {
@@ -1570,6 +1612,8 @@ static esp_err_t h_more(httpd_req_t *req)
 
 static void restart_task(void *arg)
 {
+    event_note("restart asked for from the page");
+    events_flush();
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_restart();
 }
@@ -1646,7 +1690,7 @@ void web_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 48;
+    cfg.max_uri_handlers = 56;
     cfg.recv_wait_timeout = 15;                       // firmware uploads pause while flash is erased
     cfg.lru_purge_enable = true;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
@@ -1711,6 +1755,7 @@ static void register_all(httpd_handle_t srv)
         { .uri = "/api/level", .method = HTTP_GET, .handler = h_level },
         { .uri = "/api/levels", .method = HTTP_GET, .handler = h_levels },
         { .uri = "/api/speech", .method = HTTP_GET, .handler = h_speech },
+        { .uri = "/api/events", .method = HTTP_GET, .handler = h_events },
         { .uri = "/api/speechscan", .method = HTTP_GET, .handler = h_scan },
         { .uri = "/api/speechscan", .method = HTTP_POST, .handler = h_scan },
         { .uri = "/api/bulk", .method = HTTP_POST, .handler = h_bulk },

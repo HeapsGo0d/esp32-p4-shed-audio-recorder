@@ -117,6 +117,7 @@ details.more dd { margin: 0; }
       <div class="uselegend"><span><b style="background:var(--accent)"></b>Recordings</span><span><b style="background:var(--warn)"></b>Protected</span><span><b style="background:var(--line)"></b>Free</span></div>
     </div>
     <details class="more" id="more"><summary>More details</summary><dl id="moredl"></dl></details>
+    <details class="more" id="evt"><summary>Recent events</summary><div id="evtlist"></div></details>
     <div class="pausebar" id="pausebar">
       <select id="pausefor" aria-label="Pause length">
         <option value="60">Pause for 1 hour</option>
@@ -673,10 +674,15 @@ async function refreshTimeline() {
   unmarked = 0;
   if (tlData) for (let i = 0; i < 8640; i++) if (tlData[i * 2] && !(speechData && speechData[i])) unmarked++;
   $('speechrow').hidden = !heardSlots && !unmarked;
-  refreshScan().catch(() => {});
-  const total = speechRuns.reduce((n, r) => n + r.end - r.start, 0);
-  $('speechtext').textContent = speechRuns.length ? `Speech: ${speechRuns.length} stretch${speechRuns.length > 1 ? 'es' : ''}, ${hm(total)} in all ` : 'No speech heard on this day ';
+  const total = speechRuns.reduce((n, r) => n + r.end - r.start, 0), part = unmarked >= 6;
+  $('speechtext').textContent = speechRuns.length
+    ? `Speech: ${speechRuns.length} stretch${speechRuns.length > 1 ? 'es' : ''}, ${hm(total)} in all${part ? ' (in the part checked so far)' : ''} `
+    : !heardSlots ? 'This day has not been checked for speech '
+    : part ? 'No speech in the part checked so far ' : 'No speech heard on this day ';
   $('speechprev').disabled = $('speechnext').disabled = !speechRuns.length;
+  if (zoom && zoom.day === day) { zoom.levels = tlData; zoom.speech = speechData; }   // fresher marks for the recording in the player
+  refreshScan().catch(() => {});
+
   dayMarks = marks;
   drawTimeline();
   drawZoom();
@@ -693,13 +699,30 @@ async function refreshTimeline() {
     box.append(chip);
   }
 }
+// Recent events: restarts and why, Wi-Fi drops, card faults and the like, newest first.
+async function drawEvents() {
+  const list = await api('/api/events'), box = $('evtlist');
+  box.textContent = list.length ? '' : 'Nothing has been noted yet.';
+  for (const e of list.slice(0, 60)) {
+    const row = document.createElement('div'), when = document.createElement('small');
+    row.style.cssText = 'margin-top:6px';
+    when.textContent = e.t + ' ';
+    when.style.color = 'var(--muted)';
+    row.append(when, e.e);
+    box.append(row);
+  }
+}
+$('evt').addEventListener('toggle', () => { if ($('evt').open) drawEvents().catch(() => {}); });
+
 // Speech marking: a slot counts as speech when at least a tenth of it (about a second) was.
 let speechData = null, speechRuns = [];
 const isSpeech = v => v >= 11;
 function speechJump(dir) {
   const now = secsOf($('tfrom').value), t = isNaN(now) ? (dir > 0 ? -1 : 86400) : now;
   const r = dir > 0 ? speechRuns.find(r => r.start > t + 5) : [...speechRuns].reverse().find(r => r.start < t - 5);
-  if (r) playAt(Math.max(0, r.start - 2));
+  // Start a couple of seconds early, but not before the recording that holds it begins.
+  const f = r && dayFiles.find(f => f.start <= r.start && r.start < f.start + f.seconds);
+  if (r) playAt(Math.max(f ? f.start : r.start, r.start - 2));
   else $('toolmsg').textContent = dir > 0 ? 'No later speech on this day.' : 'No earlier speech on this day.';
 }
 // Marking recordings made earlier takes about a quarter of their length.
@@ -789,13 +812,17 @@ window.addEventListener('resize', () => { drawTimeline(); drawZoom(); });
 // speech colour, a line at the playing position. Tap to move there.
 let zoom = null;
 function setZoom(url) {
+  if (zoom && zoom.url === url) { $('zoom').style.display = 'block'; drawZoom(); return; }   // the same recording again
   const m = url && url.match(/^\/rec\/([^/]+)\/(.+)$/), f = m && m[1] === day && dayFiles.find(f => f.name === m[2]);
-  zoom = f && tlData ? { url, start: f.start, seconds: f.seconds } : null;
+  // It keeps its own hold on that day's figures, so choosing another day in the list
+  // does not redraw the recording in the player with the wrong day's.
+  zoom = f && tlData ? { url, day, start: f.start, seconds: f.seconds, levels: tlData, speech: speechData } : null;
   $('zoom').style.display = zoom ? 'block' : 'none';
   drawZoom();
 }
 function drawZoom() {
-  if (!zoom || !tlData) return;
+  if (!zoom) return;
+  const tlData = zoom.levels, speechData = zoom.speech;      // this recording's own day, not the one on show
   const c = $('zoom'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
   if (!w) return;
   c.width = w * dpr; c.height = h * dpr;

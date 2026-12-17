@@ -1,4 +1,5 @@
 // Shed recorder. Recording starts first and never depends on Wi-Fi.
+#include "events.h"
 #include "esp_chip_info.h"
 #include "esp_log.h"
 #include "esp_psram.h"
@@ -28,6 +29,7 @@ void app_main(void)
              (unsigned)(esp_psram_get_size() >> 20));
 
     clock_set_timezone();
+    events_start();
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
@@ -54,6 +56,7 @@ void app_main(void)
         }
     }
     health_start();
+    event_notef("started: %s (build %s)", web_restart_reason(), ota_build());
     speech_start();
     ota_confirm_when_healthy(sd == ESP_OK);
 }

@@ -19,3 +19,5 @@ bool speech_read_day(const char *day, uint8_t *out);
 esp_err_t speech_scan_start(const char *day);
 void speech_scan_stop(void);
 void speech_scan_status(bool *busy, const char **day, int *done, int *total, const char **note);
+// Housekeeping for the scan; call every few seconds from a task with an ordinary stack.
+void speech_housekeeping(void);

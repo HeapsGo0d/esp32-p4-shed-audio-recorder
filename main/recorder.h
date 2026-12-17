@@ -73,3 +73,5 @@ void recorder_test_fail(char kind, int count);
 void recorder_set_live_sink(StreamBufferHandle_t sink);
 // A second copy of the same audio (left channel, 48 kHz) for the speech marker. Never waited for.
 void recorder_set_speech_sink(StreamBufferHandle_t sink);
+// How much audio the speech marker has missed by being behind (the recording is unaffected).
+uint32_t recorder_speech_missed_ms(void);

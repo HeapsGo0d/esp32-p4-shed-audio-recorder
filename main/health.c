@@ -1,3 +1,5 @@
+#include "events.h"
+#include "speech.h"
 #include "health.h"
 #include "recorder.h"
 
@@ -99,7 +101,12 @@ static void health_task(void *arg)
                 s_watch.attempts = 0;
             }
         } else {
-            healthy_since_us = 0;
+            // No new save since the last look. Saves come about every five seconds and
+            // so do these looks, so one look without a save is normal; the healthy spell
+            // only ends when a save is properly overdue.
+            if (t - progress_us > 20 * 1000000LL) {
+                healthy_since_us = 0;
+            }
             unsigned step = s_watch.attempts < STUCK_STEPS ? s_watch.attempts : STUCK_STEPS - 1;
             int stuck_s = (int)((t - progress_us) / 1000000);
             if (stuck_s > STUCK_RESTART_S[step]) {
@@ -109,12 +116,17 @@ static void health_task(void *arg)
                 s_watch.attempts++;
                 s_watch.stuck_s = stuck_s;
                 s_watch.fired = 1;
+                event_notef("nothing saved to the card for %d s: restarting (attempt %u)", stuck_s, (unsigned)s_watch.attempts);
+                events_flush();
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
             }
         }
+        events_flush();
+        speech_housekeeping();
         if (s_alloc_fails != fails_logged) {
             fails_logged = s_alloc_fails;
+            event_note("memory requests were refused (internal memory ran short)");
             ESP_LOGW(TAG, "RESULT memory request refused (%u so far): last was %u bytes, caps 0x%x, from %s; internal free then %u",
                      fails_logged, s_alloc_fail_size, s_alloc_fail_caps, s_alloc_fail_who, s_alloc_fail_free);
         }
@@ -124,6 +136,11 @@ static void health_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(SAMPLE_MS));
     }
 }
+
+#ifdef CONFIG_SHED_TEST_HOOKS
+// Test builds: pretend the watchdog has already restarted the board this many times.
+void health_test_set_attempts(unsigned n) { s_watch.attempts = n; }
+#endif
 
 const char *health_restart_note(void)
 {
@@ -147,7 +164,8 @@ void health_start(void)
     }
     s_watch.fired = 0;
     heap_caps_register_failed_alloc_callback(alloc_failed);
-    xTaskCreatePinnedToCore(health_task, "health", 4096, NULL, 2, NULL, 0);
+    // 8 KB: besides its own work it writes the event history and settings for others.
+    xTaskCreatePinnedToCore(health_task, "health", 8192, NULL, 2, NULL, 0);
 }
 
 void health_get(health_t *out)

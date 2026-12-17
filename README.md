@@ -78,6 +78,17 @@ The detector and the enhancement models live in the `model` flash partition, whi
 written when flashing over USB. A firmware update over Wi-Fi does not carry it; without it
 the recorder works as before and speech marking simply stays off.
 
+A scan that a restart interrupts carries on by itself a minute after start-up.
+
+## Recent events
+
+The page's "Recent events" list is a short history of things worth knowing afterwards:
+each start and why (power, a requested restart, a crash, the recording watchdog), Wi-Fi
+lost and regained, card faults, lost audio, repaired recordings, pauses, firmware updates
+and password changes. It is kept in `/sdcard/events.log` (about the last thousand; the
+previous file is `events.old`), so it survives restarts. A fault that repeats is noted
+once every ten minutes rather than every time.
+
 ### Internal memory
 
 The chip's internal memory is what the card and the Wi-Fi link depend on, and only part
@@ -97,9 +108,9 @@ These behaviours are written but have not been exercised on the hardware:
 - Rolling back a firmware update that can no longer mount the card (needs the card removed during an update).
 - A successful password change from the page (refusals are tested).
 - Marks and protection markers surviving a power cut at the moment they are written.
-- The recording watchdog clearing its count after ten healthy minutes, and its 15-minute and 6-hour steps (the 3 and 5 minute steps are tested).
-- Speech marking on live speech: the scan marked a test recording exactly where the speech was, and the live task writes its marks, but nobody has yet spoken while the live task was running.
-- The close-up graph and the speech controls have not been seen in a browser.
+- The recording watchdog's 15-minute and 6-hour steps (the 3 and 5 minute steps, and the count clearing after ten healthy minutes, are tested).
+- Protection following a recording through a rename when the marker cannot be moved (the recording now stays put and is retried; needs a failure injected on an undated recording).
+- The Recent events list and the reworded speech summary have not been seen in a browser.
 - Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.
 - Retention on a full card, including a card full of protected recordings.
 - A download that stalls, retries for 30 seconds and then gives up.

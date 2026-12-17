@@ -41,7 +41,7 @@ esp_err_t sdcard_mount(void)
     // Never format on a failed mount: a glitch must not erase recordings.
     esp_vfs_fat_sdmmc_mount_config_t mount = {
         .format_if_mount_failed = false,
-        .max_files = 8,
+        .max_files = 16,                                     // recorder 4, downloads 3, scan, enhancement 2, and odd jobs
         .allocation_unit_size = 64 * 1024,
     };
 
@@ -66,7 +66,7 @@ esp_err_t sdcard_format(void)
 {
     esp_vfs_fat_mount_config_t cfg = {
         .format_if_mount_failed = false,
-        .max_files = 8,
+        .max_files = 16,                                     // recorder 4, downloads 3, scan, enhancement 2, and odd jobs
         .allocation_unit_size = 64 * 1024,
     };
     ESP_LOGW(TAG, "formatting card: everything on it will be erased");

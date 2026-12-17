@@ -5,6 +5,7 @@
 // only kept if they work; otherwise the previous ones are restored. If the
 // recorder cannot get onto any network for a minute it also opens its own setup
 // hotspot, so it can be fixed from a phone without a USB cable.
+#include "events.h"
 #include "net.h"
 
 #include <string.h>
@@ -100,6 +101,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         wifi_event_sta_disconnected_t *d = data;
         if (s_has_ip) {
             s_disconnects++;
+            event_note("Wi-Fi connection lost");
             ESP_LOGW(TAG, "wifi disconnected (reason %d)", d->reason);
         }
         s_has_ip = false;
@@ -116,6 +118,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         int rssi = 0;
         esp_wifi_sta_get_rssi(&rssi);
         ESP_LOGI(TAG, "RESULT wifi connected: ip %s, signal %d dBm", s_ip, rssi);
+        event_note("Wi-Fi connected");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         ESP_LOGI(TAG, "a device joined the setup hotspot");
     }

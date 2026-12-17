@@ -3,6 +3,7 @@
 #include "clock.h"
 #include "enhance.h"
 #include "recorder.h"
+#include "events.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "model_path.h"
+#include "nvs.h"
 
 static const char *TAG = "speech";
 
@@ -80,7 +82,7 @@ static int open_day(const char *day, bool create)
 }
 
 // Record one slot. `keep_open` is for the live task: the day it is writing stays open.
-static void put_slot(const char *day, int slot, int percent, bool keep_open)
+static bool put_slot(const char *day, int slot, int percent, bool keep_open)
 {
     uint8_t v = 1 + (percent > 100 ? 100 : percent < 0 ? 0 : percent);
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -93,16 +95,14 @@ static void put_slot(const char *day, int slot, int percent, bool keep_open)
     }
     bool shared = s_fd >= 0 && strcmp(day, s_day) == 0;
     int fd = shared ? s_fd : open_day(day, true);
-    if (fd >= 0) {
-        lseek(fd, slot, SEEK_SET);
-        write(fd, &v, 1);
-        if (!shared) {
-            close(fd);
-        } else if (keep_open && slot % 6 == 5) {
-            fsync(fd);                                     // once a minute
-        }
+    bool ok = fd >= 0 && lseek(fd, slot, SEEK_SET) == slot && write(fd, &v, 1) == 1;
+    if (fd >= 0 && !shared) {
+        ok = close(fd) == 0 && ok;
+    } else if (fd >= 0 && keep_open && slot % 6 == 5) {
+        fsync(fd);                                         // once a minute
     }
     xSemaphoreGive(s_lock);
+    return ok;
 }
 
 bool speech_read_day(const char *day, uint8_t *out)
@@ -226,6 +226,7 @@ static struct {
     char day[16];
     volatile int done, total;
     char note[64];
+    volatile bool ended;                 // finished or stopped (not merely interrupted by a restart)
 } s_scan;
 
 static int by_start(const void *a, const void *b)
@@ -339,7 +340,12 @@ static void scan_task(void *arg)
                 at = -1;
                 continue;
             }
-            put_slot(s_scan.day, slot, heard ? 100 * spoken / heard : 0, false);
+            if (!put_slot(s_scan.day, slot, heard ? 100 * spoken / heard : 0, false)) {
+                // Not counted as done, and not worth carrying on if the card will not take it.
+                strlcpy(s_scan.note, "stopped: the card refused the marks", sizeof(s_scan.note));
+                s_scan.cancel = true;
+                break;
+            }
             marks[slot] = 1;
             s_scan.done++;
         }
@@ -347,7 +353,10 @@ static void scan_task(void *arg)
             close(fd);
         }
     }
-    snprintf(s_scan.note, sizeof(s_scan.note), s_scan.cancel ? "stopped" : "finished");
+    if (!s_scan.note[0]) {
+        snprintf(s_scan.note, sizeof(s_scan.note), s_scan.cancel ? "stopped" : "finished");
+    }
+    event_notef("looking for speech in %s %s: %d of %d pieces checked", s_scan.day, s_scan.note, s_scan.done, total);
     ESP_LOGW(TAG, "RESULT speech scan of %s %s: %d of %d pieces in %d s", s_scan.day, s_scan.note, s_scan.done, total,
              (int)((esp_timer_get_time() - t0) / 1000000));
 done:
@@ -359,6 +368,7 @@ done:
     free(raw);
     free(in);
     free(out);
+    s_scan.ended = true;
     s_scan.busy = false;
     vTaskDeleteWithCaps(NULL);
 }
@@ -376,6 +386,13 @@ esp_err_t speech_scan_start(const char *day)
     s_scan.done = s_scan.total = 0;
     s_scan.note[0] = 0;
     strlcpy(s_scan.day, day, sizeof(s_scan.day));
+    // Remember it, so that a restart part-way does not end it (see speech_housekeeping).
+    nvs_handle_t nvs;
+    if (nvs_open("speech", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_str(nvs, "scan", day);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
     // Lowest priority of all the audio work, on the web side's processor.
     if (xTaskCreatePinnedToCoreWithCaps(scan_task, "speechscan", 24 * 1024, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
         s_scan.busy = false;
@@ -385,6 +402,35 @@ esp_err_t speech_scan_start(const char *day)
 }
 
 void speech_scan_stop(void) { s_scan.cancel = true; }
+
+// Called every few seconds from a task with an ordinary stack (the scan's own stack is
+// in external memory, so it may not write settings). Forgets a scan that has ended, and
+// a minute after start-up carries on with one that a restart interrupted.
+void speech_housekeeping(void)
+{
+    static bool resumed;
+    nvs_handle_t nvs;
+    if (s_scan.ended) {
+        s_scan.ended = false;
+        if (nvs_open("speech", NVS_READWRITE, &nvs) == ESP_OK) {
+            nvs_erase_key(nvs, "scan");
+            nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+    }
+    if (!resumed && s_running && esp_timer_get_time() > 60 * 1000000LL) {
+        resumed = true;
+        char day[16] = "";
+        size_t len = sizeof(day);
+        if (!s_scan.busy && nvs_open("speech", NVS_READONLY, &nvs) == ESP_OK) {
+            if (nvs_get_str(nvs, "scan", day, &len) == ESP_OK && strlen(day) == 10) {
+                ESP_LOGW(TAG, "RESULT carrying on looking for speech in %s after the restart", day);
+                speech_scan_start(day);
+            }
+            nvs_close(nvs);
+        }
+    }
+}
 
 void speech_scan_status(bool *busy, const char **day, int *done, int *total, const char **note)
 {

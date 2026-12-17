@@ -6,6 +6,7 @@
 // count, so consecutive files join without a gap. Each file is created at its full
 // size with a complete header; a small journal records how much real audio it
 // holds so an interrupted file can be cut to length on the next boot.
+#include "events.h"
 #include "recorder.h"
 #include "audio_src.h"
 #include "board.h"
@@ -94,6 +95,7 @@ static pending_t *s_pending;                 // MAX_PENDING entries, in external
 static int s_n_pending;
 static float s_mean_square[AUDIO_CHANNELS];
 static volatile StreamBufferHandle_t s_live_sink, s_speech_sink;
+static volatile uint32_t s_speech_missed;         // frames the speech marker was too far behind to take
 
 // Pause state. The writer task decides; the capture task only reads s_paused.
 enum { PAUSE_OFF, PAUSE_TIMED, PAUSE_UNTIL_RESUMED };
@@ -199,6 +201,7 @@ static void storage_failed(const char *what)
     strlcpy(s_st.last_fault, what, sizeof(s_st.last_fault));
     s_st.last_fault_us = esp_timer_get_time();
     ESP_LOGE(TAG, "RESULT storage fault: %s (errno %d)", what, errno);
+    event_notef("card fault: %s", what);
 }
 
 static bool journal_read(journal_t *out)
@@ -250,6 +253,8 @@ static bool finalize_partial(const char *path, uint32_t data_bytes)
     }
     ESP_LOGW(TAG, "RESULT repaired %s: kept %.1f s of audio", path,
              (double)data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
+    event_notef("repaired a recording cut short by the restart: kept %.0f s",
+                (double)data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
     return true;
 }
 
@@ -280,13 +285,23 @@ static bool dated_path(time_t t, char *out, size_t len)
 // Rename a recording, taking its "protected" marker with it.
 static int rename_recording(const char *from, const char *to)
 {
-    if (TEST_FAILS(s_fail_rename) || rename(from, to) != 0) {
-        return -1;
-    }
+    // A protected recording's marker goes first, so the recording is never without
+    // one under either name. If the marker will not move, nor does the recording: the
+    // caller tries again later.
     char keep_from[112], keep_to[112];
+    struct stat st;
     snprintf(keep_from, sizeof(keep_from), "%s.keep", from);
     snprintf(keep_to, sizeof(keep_to), "%s.keep", to);
-    rename(keep_from, keep_to);                               // fails harmlessly when not protected
+    bool moved = rename(keep_from, keep_to) == 0;
+    if (!moved && (stat(keep_from, &st) == 0 || errno != ENOENT)) {
+        return -1;                                            // protected (or cannot tell), and the marker is stuck
+    }
+    if (TEST_FAILS(s_fail_rename) || rename(from, to) != 0) {
+        if (moved) {
+            rename(keep_to, keep_from);
+        }
+        return -1;
+    }
     return 0;
 }
 
@@ -616,10 +631,13 @@ static void capture_task(void *arg)
             }
             if (speech && xStreamBufferSpacesAvailable(speech) >= sizeof(mono)) {
                 xStreamBufferSend(speech, mono, sizeof(mono), 0);   // whole blocks or nothing; never waits
+            } else if (speech) {
+                s_speech_missed += CAPTURE_FRAMES;                  // the marker is behind: it misses this, the recording does not
             }
         }
         if (!ring_put((const uint8_t *)block, sizeof(block))) {
             s_st.overrun_frames += CAPTURE_FRAMES;            // writer fell 20 s behind: audio lost
+            event_note("audio lost: the card could not keep up");
         }
         s_frames_captured += CAPTURE_FRAMES;
         size_t used = ring_used();
@@ -756,6 +774,7 @@ static void pause_update(void)
             s_pause_mode = PAUSE_OFF;
             pause_store();
             ESP_LOGW(TAG, "RESULT pause ended, recording again");
+            event_note("pause ended, recording again");
         }
     }
     uint8_t reason = paused ? 1 : 0;
@@ -794,6 +813,8 @@ esp_err_t recorder_set_schedule(bool on, int start_min, int end_min)
     }
     ESP_LOGW(TAG, "RESULT recording hours %s (%02d:%02d to %02d:%02d)", on ? "on" : "off", start_min / 60, start_min % 60,
              end_min / 60, end_min % 60);
+    event_notef("recording hours %s (%02d:%02d to %02d:%02d)", on ? "on" : "off", start_min / 60, start_min % 60,
+             end_min / 60, end_min % 60);
     return ESP_OK;
 }
 
@@ -813,6 +834,8 @@ esp_err_t recorder_pause(int minutes)
     s_pause_mode = minutes > 0 ? PAUSE_TIMED : minutes < 0 ? PAUSE_UNTIL_RESUMED : PAUSE_OFF;
     pause_store();
     ESP_LOGW(TAG, "RESULT %s", minutes > 0 ? "recording paused for a set time" : minutes < 0 ? "recording paused until resumed"
+                                                                                   : "recording resumed");
+    event_note(minutes > 0 ? "recording paused for a set time" : minutes < 0 ? "recording paused until resumed"
                                                                                    : "recording resumed");
     return ESP_OK;
 }
@@ -938,6 +961,7 @@ static void writer_task(void *arg)
 
 void recorder_set_live_sink(StreamBufferHandle_t sink) { s_live_sink = sink; }
 void recorder_set_speech_sink(StreamBufferHandle_t sink) { s_speech_sink = sink; }
+uint32_t recorder_speech_missed_ms(void) { return s_speech_missed / (AUDIO_RATE_HZ / 1000); }
 
 void recorder_wav_header(uint8_t *header, uint32_t data_bytes) { wav_header(header, data_bytes); }
 

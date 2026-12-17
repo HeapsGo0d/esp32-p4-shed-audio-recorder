@@ -1,3 +1,4 @@
+#include "events.h"
 #include "clock.h"
 
 #include <stdlib.h>
@@ -10,6 +11,9 @@ static volatile bool s_synced;
 
 static void on_sync(struct timeval *tv)
 {
+    if (!s_synced) {
+        event_note("clock set from the network");            // only the first time; it re-checks hourly
+    }
     s_synced = true;
     struct tm tm;
     char buf[40];
