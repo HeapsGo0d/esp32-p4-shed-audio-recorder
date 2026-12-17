@@ -156,6 +156,13 @@ details.more dd { margin: 0; }
       <button id="clip">Download clip</button>
       <span id="toolmsg"></span>
     </div>
+    <details class="card" id="enhcard" style="margin-top:10px">
+      <summary>Speech enhancement (experiment)</summary>
+      <p>Makes several processed versions of the audio between the two times above (up to two minutes, within one recording) so they can be compared by ear. The recording itself is never changed. All versions are set to the same loudness.</p>
+      <button id="enhrun">Make versions</button> <span id="enhmsg"></span>
+      <progress id="enhbar" max="100" value="0" hidden style="display:block;width:100%;margin-top:8px"></progress>
+      <div id="enhsets"></div>
+    </details>
     <div class="card" style="margin-top:10px">
       <div class="bulk" id="bulk">
         <label><input type="checkbox" id="selall"> <span id="selcount">Select all</span></label>
@@ -742,6 +749,68 @@ $('clip').onclick = () => {
   if (!dayFiles.some(f => f.start < b && f.start + f.seconds > a)) {
     $('toolmsg').textContent = 'Nothing was recorded between those times on this day.'; return; }
   location.href = `/api/clip?day=${day}&start=${a}&len=${b - a}`;
+};
+
+// Speech-enhancement experiment: ask for a set of versions, then list the sets for playing.
+let enhTimer = null;
+async function refreshEnh() {
+  clearTimeout(enhTimer);
+  const e = await api('/api/enhance');
+  $('enhrun').disabled = e.busy;
+  $('enhbar').hidden = !e.busy;
+  $('enhbar').style.display = e.busy ? 'block' : 'none';
+  $('enhbar').value = e.percent;
+  const left = e.left_s >= 90 ? `about ${Math.round(e.left_s / 60)} minutes left` : e.left_s >= 10 ? `about ${Math.round(e.left_s / 10) * 10} seconds left` : 'nearly done';
+  if (e.busy) $('enhmsg').textContent = `Working: ${e.step} (${e.percent}%, ${left})`;
+  else if (e.step.startsWith('failed')) $('enhmsg').textContent = `Last run ${e.step}.`;
+  else if ($('enhmsg').textContent.startsWith('Working')) $('enhmsg').textContent = 'Done.';
+  const box = $('enhsets');
+  box.textContent = '';
+  for (const s of e.sets.sort((a, b) => b.name.localeCompare(a.name))) {
+    const m = s.name.match(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)_(\d+)s$/);
+    const title = m ? `${m[3]}/${m[2]} ${m[4]}:${m[5]}:${m[6]}, ${m[7]} seconds` : s.name;
+    const head = document.createElement('div');
+    head.style.cssText = 'margin-top:12px;font-weight:600';
+    head.textContent = title + ' ';
+    const del = document.createElement('button');
+    del.textContent = 'Remove';
+    del.onclick = async () => {
+      if (!confirm(`Remove the versions made for ${title}?`)) return;
+      await api(`/api/enhance?delete=${encodeURIComponent(s.name)}`, { method: 'POST' }).catch(err => alert(err.message));
+      refreshEnh();
+    };
+    head.append(del);
+    box.append(head);
+    for (const v of s.versions) {
+      const row = document.createElement('div');
+      row.style.cssText = 'margin-top:6px';
+      const b = document.createElement('button');
+      b.textContent = 'Play';
+      b.disabled = !v.ok;
+      b.onclick = () => play(`/enh/${s.name}/${v.file}.wav`, `${v.label} (${title})`);
+      const note = document.createElement('small');
+      note.textContent = ` ${v.note}`;
+      const dl = document.createElement('a');
+      dl.textContent = 'Download';
+      dl.href = `/enh/${s.name}/${v.file}.wav`;
+      dl.download = `${s.name}_${v.file}.wav`;
+      if (!v.ok) dl.removeAttribute('href');
+      row.append(b, ' ', dl, ` ${v.label} `, note);
+      box.append(row);
+    }
+  }
+  if (e.busy) enhTimer = setTimeout(() => refreshEnh().catch(() => {}), 2000);
+}
+$('enhcard').addEventListener('toggle', () => { if ($('enhcard').open) refreshEnh().catch(() => {}); });
+$('enhrun').onclick = async () => {
+  const a = secsOf($('tfrom').value), b = secsOf($('tto').value);
+  if (isNaN(a) || isNaN(b) || b <= a) { $('enhmsg').textContent = 'Set the From and to times above first.'; return; }
+  if (b - a < 5 || b - a > 120) { $('enhmsg').textContent = 'Choose between 5 seconds and 2 minutes.'; return; }
+  try {
+    await api(`/api/enhance?day=${day}&start=${a}&len=${b - a}`, { method: 'POST' });
+    $('enhmsg').textContent = 'Working: starting';
+    refreshEnh();
+  } catch (err) { $('enhmsg').textContent = err.message; }
 };
 
 // Sound level meter: the bar is the average level, the tick is the recent peak (-60 dB to 0 dB).

@@ -43,6 +43,24 @@ Later updates can go over Wi-Fi: on the web page, Controller > Firmware update, 
 
 The on-board ESP32-C6 must run ESP-Hosted firmware matching the host (3.1.0). `c6_firmware/` builds it, and `tools/build.sh c6update` makes a host build that installs it over the internal link.
 
+## Speech enhancement (experiment)
+
+Under Recordings, "Speech enhancement (experiment)" takes the audio between the From and
+to times (5 seconds to 2 minutes, within one recording) and makes nine versions of it for
+comparing by ear: the original, rumble removed, both microphones added, neural noise
+reduction (Espressif nsnet3), a neural two-microphone beamformer with and without its
+clean-up stage, and an adaptive beamformer with and without noise reduction. They are
+16 kHz mono files under `/sdcard/enh/` on the card, all set to the same loudness. The
+recordings themselves are never changed, and the work runs at low priority on the web
+side's processor so recording is unaffected. A 40-second piece takes about three and a
+half minutes.
+
+Notes for anyone changing it: both microphones are raised by the same amount before
+processing because shed audio is far quieter than the library expects; each method is
+warmed up on the first two seconds because the beamformer's first second is unusable;
+and `main/CMakeLists.txt` links `libnn_beamforming.a` itself because esp-sr 2.6.2 ships
+it without linking it.
+
 ## Not yet tested
 
 These behaviours are written but have not been exercised on the hardware:
@@ -52,6 +70,7 @@ These behaviours are written but have not been exercised on the hardware:
 - A successful password change from the page (refusals are tested).
 - Marks and protection markers surviving a power cut at the moment they are written.
 - The recording watchdog clearing its count after ten healthy minutes, and its 15-minute and 6-hour steps (the 3 and 5 minute steps are tested).
+- Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.
 - Retention on a full card, including a card full of protected recordings.
 - A download that stalls, retries for 30 seconds and then gives up.
 

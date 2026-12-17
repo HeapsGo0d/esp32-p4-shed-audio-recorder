@@ -13,6 +13,7 @@
 #include "ota.h"
 #include "tls.h"
 #include "health.h"
+#include "enhance.h"
 #include "esp_https_server.h"
 #include "recorder.h"
 #include "stress.h"
@@ -43,6 +44,7 @@
 static const char *TAG = "web";
 
 #define REC_ROOT       SD_MOUNT_POINT "/rec"
+#define ENH_ROOT       SD_MOUNT_POINT "/enh"
 #define MAX_SESSIONS   4
 #define TOKEN_LEN      32                     // hex characters
 #define MAX_DOWNLOADS  3
@@ -511,7 +513,9 @@ static bool rec_path(const char *uri, char *out, size_t len)
     if (q) {
         *q = 0;
     }
-    if (strncmp(tmp, "/rec/", 5) != 0) {
+    // /rec/<day>/<file> is a recording; /enh/<set>/<file> is a processed version of a clip.
+    bool enh = strncmp(tmp, "/enh/", 5) == 0;
+    if (!enh && strncmp(tmp, "/rec/", 5) != 0) {
         return false;
     }
     char *day = tmp + 5, *slash = strchr(day, '/');
@@ -522,7 +526,7 @@ static bool rec_path(const char *uri, char *out, size_t len)
     if (!safe_name(day) || !safe_name(slash + 1) || !is_wav(slash + 1)) {
         return false;
     }
-    snprintf(out, len, REC_ROOT "/%s/%s", day, slash + 1);
+    snprintf(out, len, "%s/%s/%s", enh ? ENH_ROOT : REC_ROOT, day, slash + 1);
     return true;
 }
 
@@ -1021,6 +1025,132 @@ static esp_err_t h_rec_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+// ---- speech-enhancement experiment -------------------------------------------------------
+
+// GET /api/enhance -> what the experiment is doing, and the sets of versions already made
+static esp_err_t h_enh_get(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    bool busy;
+    const char *step, *set;
+    int percent, left_s;
+    enhance_status(&busy, &step, &set, &percent, &left_s);
+    char out[520], esc[200], line[200], path[160];
+    httpd_resp_set_type(req, "application/json");
+    json_str(esc, sizeof(esc), step);
+    snprintf(out, sizeof(out), "{\"busy\":%s,\"step\":\"%s\",\"percent\":%d,\"left_s\":%d,\"max_seconds\":%d,\"sets\":[",
+             busy ? "true" : "false", esc, percent, left_s, ENHANCE_MAX_SECONDS);
+    httpd_resp_sendstr_chunk(req, out);
+    DIR *d = opendir(ENH_ROOT);
+    struct dirent *f;
+    int n = 0;
+    while (d && (f = readdir(d)) != NULL && n < 40) {
+        if (f->d_name[0] == '.' || !safe_name(f->d_name) || strlen(f->d_name) > 40 ||
+            (busy && strcmp(f->d_name, set) == 0)) {          // the one being made is not ready to show
+            continue;
+        }
+        snprintf(out, sizeof(out), "%s{\"name\":\"%.40s\",\"versions\":[", n++ ? "," : "", f->d_name);
+        httpd_resp_sendstr_chunk(req, out);
+        snprintf(path, sizeof(path), ENH_ROOT "/%.40s/info.txt", f->d_name);
+        FILE *info = fopen(path, "r");
+        int v = 0;
+        while (info && fgets(line, sizeof(line), info)) {
+            // file <tab> what it is <tab> how long it took <tab> gain applied
+            line[strcspn(line, "\r\n")] = 0;
+            char *label = strchr(line, '\t'), *note = label ? strchr(label + 1, '\t') : NULL;
+            if (!note) {
+                continue;
+            }
+            *label++ = 0;
+            *note++ = 0;
+            for (char *t = note; *t; t++) {
+                *t = *t == '\t' ? ',' : *t;
+            }
+            struct stat st;
+            snprintf(path, sizeof(path), ENH_ROOT "/%.40s/%.40s.wav", f->d_name, line);
+            int len = snprintf(out, sizeof(out), "%s{\"file\":\"", v++ ? "," : "");
+            json_str(out + len, 60, line);
+            len += strlen(out + len);
+            len += snprintf(out + len, sizeof(out) - len, "\",\"ok\":%s,\"label\":\"", safe_name(line) && stat(path, &st) == 0 ? "true" : "false");
+            json_str(out + len, 120, label);
+            len += strlen(out + len);
+            len += snprintf(out + len, sizeof(out) - len, "\",\"note\":\"");
+            json_str(out + len, 160, note);
+            strlcat(out, "\"}", sizeof(out));
+            httpd_resp_sendstr_chunk(req, out);
+        }
+        if (info) {
+            fclose(info);
+        }
+        httpd_resp_sendstr_chunk(req, "]}");
+    }
+    if (d) {
+        closedir(d);
+    }
+    httpd_resp_sendstr_chunk(req, "]}");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+// POST /api/enhance?day=2026-12-17&start=34200&len=60 -> make a set of versions
+// POST /api/enhance?delete=<set>                       -> remove a set
+static esp_err_t h_enh_post(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[96], day[16] = "", v[48] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "nothing asked for");
+    }
+    if (httpd_query_key_value(q, "delete", v, sizeof(v)) == ESP_OK) {
+        bool busy;
+        const char *step, *set;
+        int percent, left_s;
+        enhance_status(&busy, &step, &set, &percent, &left_s);
+        if (!safe_name(v) || v[0] == '.' || (busy && strcmp(v, set) == 0)) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "that set cannot be removed");
+        }
+        char dir[80], path[400];
+        snprintf(dir, sizeof(dir), ENH_ROOT "/%s", v);
+        DIR *d = opendir(dir);
+        struct dirent *f;
+        while (d && (f = readdir(d)) != NULL) {
+            if (f->d_name[0] != '.') {
+                snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
+                unlink(path);
+            }
+        }
+        if (d) {
+            closedir(d);
+        }
+        if (rmdir(dir) != 0) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "could not remove it");
+        }
+        return httpd_resp_sendstr(req, "{\"ok\":true}");
+    }
+    int start = -1, len = 0;
+    httpd_query_key_value(q, "day", day, sizeof(day));
+    if (httpd_query_key_value(q, "start", v, sizeof(v)) == ESP_OK) {
+        start = atoi(v);
+    }
+    if (httpd_query_key_value(q, "len", v, sizeof(v)) == ESP_OK) {
+        len = atoi(v);
+    }
+    if (!safe_name(day) || !isdigit((unsigned char)day[0])) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "which day?");
+    }
+    esp_err_t err = enhance_start(day, start, len);
+    if (err == ESP_ERR_INVALID_STATE) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "it is still working on the last one");
+    }
+    if (err == ESP_ERR_INVALID_ARG) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "choose between 5 seconds and 2 minutes");
+    }
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "could not start");
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 // ---- microphone settings ---------------------------------------------------------------
 
 // GET /api/mic -> which microphones are in use, the gain, and what the external mics are delivering
@@ -1511,6 +1641,9 @@ static void register_all(httpd_handle_t srv)
         { .uri = "/api/schedule", .method = HTTP_POST, .handler = h_schedule },
         { .uri = "/api/more", .method = HTTP_GET, .handler = h_more },
         { .uri = "/api/clip", .method = HTTP_GET, .handler = h_rec_get },
+        { .uri = "/enh/*", .method = HTTP_GET, .handler = h_rec_get },
+        { .uri = "/api/enhance", .method = HTTP_GET, .handler = h_enh_get },
+        { .uri = "/api/enhance", .method = HTTP_POST, .handler = h_enh_post },
         { .uri = "/api/format", .method = HTTP_POST, .handler = h_format },
         { .uri = "/api/restart", .method = HTTP_POST, .handler = h_restart },
         { .uri = "/api/mic", .method = HTTP_GET, .handler = h_mic_get },

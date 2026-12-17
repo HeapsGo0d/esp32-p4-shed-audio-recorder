@@ -58,3 +58,7 @@ CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+
+# Speech-enhancement experiment (step 5): Espressif's speech library with its
+# noise-reduction model nsnet3 packed into the "model" partition.
+CONFIG_SR_NSN_NSNET3=y
