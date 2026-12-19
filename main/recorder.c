@@ -765,8 +765,10 @@ static void capture_task(void *arg)
             for (int i = 0; i < CAPTURE_FRAMES; i++) {
                 mono[i] = block[i * AUDIO_CHANNELS];
             }
-            if (sink) {
-                xStreamBufferSend(sink, mono, sizeof(mono), 0);
+            // Live listeners get both microphones (the live task drops one for those who
+            // asked for mono). Whole blocks or nothing, so the channels never slip.
+            if (sink && xStreamBufferSpacesAvailable(sink) >= CAPTURE_FRAMES * AUDIO_CHANNELS * sizeof(int16_t)) {
+                xStreamBufferSend(sink, block, CAPTURE_FRAMES * AUDIO_CHANNELS * sizeof(int16_t), 0);
             }
             if (speech && xStreamBufferSpacesAvailable(speech) >= sizeof(mono)) {
                 xStreamBufferSend(speech, mono, sizeof(mono), 0);   // whole blocks or nothing; never waits

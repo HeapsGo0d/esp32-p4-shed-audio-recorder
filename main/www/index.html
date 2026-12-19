@@ -141,8 +141,8 @@ details.more dd { margin: 0; }
         <div class="meter" role="img" aria-label="Right sound level"><i id="levelbar1"></i><u id="levelpeak1"></u></div>
       </div>
     </div>
-    <div style="margin-top:12px"><button id="livebtn">Listen live</button> <span id="livemsg" style="color:var(--muted)"></span>
-      <p style="color:var(--muted);font-size:14px;margin:6px 0 0">Live listening plays one microphone only (the left one, or the on-board one). Recordings keep both.</p></div>
+    <div style="margin-top:12px"><button id="livebtn">Listen live</button> <label style="margin-left:8px"><input type="checkbox" id="livestereo"> Stereo</label> <span id="livemsg" style="color:var(--muted)"></span>
+      <p style="color:var(--muted);font-size:14px;margin:6px 0 0">Live listening plays one microphone (the left one, or the on-board one) unless Stereo is ticked, which plays both and uses twice the data. Recordings always keep both.</p></div>
 
     <h2>Recordings</h2>
     <div class="days" id="days"></div>
@@ -1044,8 +1044,14 @@ async function refreshLevel() {
 }
 setInterval(() => refreshLevel().catch(() => {}), 500);
 
-// Live listening: 48 kHz mono PCM over a WebSocket, queued into WebAudio a little
-// ahead of the clock so small network hiccups do not click.
+// Live listening: 48 kHz PCM over a WebSocket (one microphone, or both interleaved when
+// Stereo is ticked), queued into WebAudio a little ahead of the clock so small network
+// hiccups do not click.
+$('livestereo').checked = localStorage.getItem('livestereo') === '1';
+$('livestereo').onchange = () => {
+  localStorage.setItem('livestereo', $('livestereo').checked ? '1' : '0');
+  if (liveWs) { stopLive(); $('livebtn').onclick(); }        // listening already: start again the new way
+};
 let liveWs = null, liveCtx = null, liveAt = 0;
 function stopLive(msg) {
   if (liveWs) { liveWs.onclose = null; liveWs.close(); liveWs = null; }
@@ -1059,14 +1065,17 @@ $('livebtn').onclick = () => {
   liveCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
   liveCtx.resume();
   liveAt = 0;
-  liveWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/live`);
+  const ch = $('livestereo').checked ? 2 : 1;
+  liveWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/live${ch === 2 ? '?stereo=1' : ''}`);
   liveWs.binaryType = 'arraybuffer';
   $('livebtn').textContent = 'Stop listening'; $('livebtn').className = 'sel';
   $('livemsg').textContent = 'connecting…';
   liveWs.onmessage = e => {
-    const pcm = new Int16Array(e.data), buf = liveCtx.createBuffer(1, pcm.length, 48000);
-    const out = buf.getChannelData(0);
-    for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+    const pcm = new Int16Array(e.data), n = Math.floor(pcm.length / ch), buf = liveCtx.createBuffer(ch, n, 48000);
+    for (let c = 0; c < ch; c++) {
+      const out = buf.getChannelData(c);
+      for (let i = 0; i < n; i++) out[i] = pcm[i * ch + c] / 32768;
+    }
     const src = liveCtx.createBufferSource();
     src.buffer = buf; src.connect(liveCtx.destination);
     const now = liveCtx.currentTime;

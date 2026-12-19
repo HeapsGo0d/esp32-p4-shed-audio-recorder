@@ -88,6 +88,11 @@ static void apply_creds(void)
     wifi_config_t wc = { 0 };
     strlcpy((char *)wc.sta.ssid, s_creds.ssid, sizeof(wc.sta.ssid));
     strlcpy((char *)wc.sta.password, s_creds.pass, sizeof(wc.sta.password));
+    // A network with several access points under one name (a mesh): look on every
+    // channel and join the strongest, not the first to answer, which can be the
+    // farthest one.
+    wc.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wc.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     esp_wifi_set_config(WIFI_IF_STA, &wc);
 }
 
@@ -150,9 +155,29 @@ static void hotspot(bool on)
 }
 
 // Once a second: run the trial of new details, and open or close the hotspot.
+#define WEAK_SIGNAL_DBM (-75)
+#define STRONGER_BY_DB  12
+
+// The strongest signal on offer from the network we are on, or 0 if none was seen.
+static int best_signal_on_offer(void)
+{
+    uint16_t n = 20;
+    int best = 0;
+    wifi_ap_record_t *aps = calloc(n, sizeof(wifi_ap_record_t));
+    if (aps && esp_wifi_scan_start(NULL, true) == ESP_OK && esp_wifi_scan_get_ap_records(&n, aps) == ESP_OK) {
+        for (int i = 0; i < n; i++) {
+            if (strcmp((char *)aps[i].ssid, s_creds.ssid) == 0 && (!best || aps[i].rssi > best)) {
+                best = aps[i].rssi;
+            }
+        }
+    }
+    free(aps);
+    return best;
+}
+
 static void supervisor_task(void *arg)
 {
-    int offline_s = 0, online_s = 0, retry_s = 0;
+    int offline_s = 0, online_s = 0, retry_s = 0, weak_s = 0;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
 
@@ -188,6 +213,21 @@ static void supervisor_task(void *arg)
             offline_s = 0;
             if (s_hotspot && ++online_s >= HOTSPOT_LINGER_S) {
                 hotspot(false);
+            }
+            // Stuck on a weak access point (the board does not move between them by
+            // itself): after a minute of it, see whether the same network has a clearly
+            // stronger one and, if so, rejoin, which picks the strongest. Looked into at
+            // most every ten minutes, since looking briefly interrupts the connection.
+            int now = net_rssi();
+            weak_s = now && now < WEAK_SIGNAL_DBM && !s_hotspot ? weak_s + 1 : 0;
+            if (weak_s >= 60) {
+                weak_s = -540;
+                int best = best_signal_on_offer();
+                if (best && best >= now + STRONGER_BY_DB) {
+                    ESP_LOGW(TAG, "RESULT signal %d dBm, but %d dBm is on offer: moving to the stronger access point", now, best);
+                    event_notef("Wi-Fi signal weak (%d dBm): moving to a stronger access point (%d dBm)", now, best);
+                    esp_wifi_disconnect();                 // the disconnect handler rejoins
+                }
             }
         } else {
             online_s = 0;
