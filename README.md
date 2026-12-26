@@ -119,8 +119,28 @@ These behaviours are written but have not been exercised on the hardware:
 - The event history under a failing card (it has its own task so that it cannot hold up the watchdog).
 - The page is tested in a headless desktop browser against replayed answers from the board (speech navigation, speed, speech only, day switching, a failed refresh, Recent events). It has not been tested this way on a phone, nor with real audio through the speech-only skipping.
 - Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.
-- Retention on a full card, including a card full of protected recordings.
+- A card full of protected recordings, and a day folder holding more than 256 protected recordings (the search then asks the card about each one, which is slower).
 - A download that stalls, retries for 30 seconds and then gives up.
+
+## When the card is full
+
+The card is kept nearly full: before each new 15-minute recording the oldest
+unprotected one is deleted if there is not room for two more. A week-long run on a
+128 GB card (19 to 26 December 2026) showed what that costs. Until the card filled,
+no audio was lost. Once it had, about 13 seconds were lost at many of the changes
+from one recording to the next, 15 minutes in three days, because finding the oldest
+recording asked the card about the protection marker of every recording it held
+(7 seconds for 700 of them, and it ran twice) while only 21 seconds of audio could
+wait in the buffer.
+
+Now the search reads only the oldest day's folder and learns which recordings are
+protected from the folder listing (56 ms on the same card), it is skipped when the
+card has room, and the buffer holds 43 seconds. One slower case remains: when the
+free space is in pieces (recordings cut short by restarts leave gaps), looking for an
+unbroken stretch takes about 7 seconds before the oldest recording is removed to
+make one. That is well inside the buffer, and it happens once per start-up: after
+that the oldest recording is removed first and the change takes about a second. `max_change_ms` in `/api/status` is the
+longest change since start-up.
 
 ## When the clock is unknown
 

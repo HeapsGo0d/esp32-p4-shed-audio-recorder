@@ -1,6 +1,6 @@
 // Continuous recorder.
 //
-//   capture task -> 4 MB ring in PSRAM -> writer task -> preallocated WAV files
+//   capture task -> 8 MB ring in PSRAM -> writer task -> preallocated WAV files
 //
 // Files are fixed length (CONFIG_SHED_FILE_SECONDS) and rotate on an exact sample
 // count, so consecutive files join without a gap. Each file is created at its full
@@ -39,7 +39,7 @@ static const char *TAG = "recorder";
 #define JOURNAL_PATH   REC_DIR "/journal.bin"
 
 #define WAV_HEADER     REC_WAV_HEADER         // one sector, so audio writes stay sector-aligned
-#define RING_BYTES     (4 * 1024 * 1024)      // about 20 s of audio
+#define RING_BYTES     (8 * 1024 * 1024)      // about 43 s of audio
 #define WRITE_CHUNK    (64 * 1024)            // one FAT cluster
 #define CAPTURE_FRAMES 960                    // 20 ms
 #define SYNC_US        (5 * 1000 * 1000)
@@ -541,63 +541,166 @@ static bool is_pending(const char *path)
     return false;
 }
 
-// Oldest deletable recording, and the number of recordings on the card.
+// Oldest deletable recording. Returns 0 (with out empty if there is none), or -1 if the
+// card could not be read.
 // Day folders sort by date. "unsynced" holds files from boots that never learned
 // the time; their age is unknown, so they are treated as oldest.
-static int find_oldest(char *out, size_t len)
+//
+// This runs at the change from one recording to the next, while audio waits in the
+// buffer, so it must stay quick however many recordings the card holds. It therefore
+// reads only as many day folders as it needs, oldest first, and learns which
+// recordings are protected from the folder listing itself instead of asking the card
+// about each one. (Asking about each of 700 recordings took 7 seconds.)
+#define MAX_KEEPS 256
+typedef char keep_name_t[48];
+
+static int oldest_in_day(const char *dir, char *out, size_t len)
 {
-    char best_dir[32] = "", best_rank[32] = "", best_file[64] = "";
-    bool have_best = false;
-    int count = 0;
-    out[0] = 0;
-    DIR *root = opendir(REC_DIR);
-    if (!root) {
-        return -1;                                            // the card could not be read
+    static keep_name_t *keeps;                                // names of this folder's protected recordings
+    if (!keeps) {
+        keeps = heap_caps_malloc(MAX_KEEPS * sizeof(keep_name_t), MALLOC_CAP_SPIRAM);
     }
-    struct dirent *d;
-    while ((d = readdir(root)) != NULL) {
-        if (d->d_type != DT_DIR) {
+    out[0] = 0;
+    DIR *sub = opendir(dir);
+    if (!sub) {
+        return -1;                                            // an unreadable day might hold the oldest file
+    }
+    // First the markers ("<recording>.wav.keep")...
+    int n_keeps = 0;
+    bool listed = keeps != NULL;                              // false: too many to list, ask the card instead
+    struct dirent *f;
+    errno = 0;
+    while ((f = readdir(sub)) != NULL) {
+        size_t n = strlen(f->d_name);
+        if (n > 9 && strcmp(f->d_name + n - 9, ".wav.keep") == 0) {
+            if (n - 5 >= sizeof(keep_name_t) || n_keeps >= MAX_KEEPS) {
+                listed = false;
+            } else if (listed) {
+                memcpy(keeps[n_keeps], f->d_name, n - 5);
+                keeps[n_keeps++][n - 5] = 0;
+            }
+        }
+    }
+    if (errno) {
+        closedir(sub);
+        return -1;                                            // the listing stopped early: do not guess
+    }
+    // ...then the earliest recording without one.
+    char best[64] = "";
+    rewinddir(sub);
+    errno = 0;
+    while ((f = readdir(sub)) != NULL) {
+        size_t n = strlen(f->d_name);
+        if (n < 5 || n >= sizeof(best) || strcmp(f->d_name + n - 4, ".wav") != 0 ||
+            (best[0] && strcmp(f->d_name, best) >= 0)) {
             continue;
         }
+        char path[600];
+        snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
+        if (strcmp(path, s_st.current_file) == 0 || is_pending(path)) {
+            continue;
+        }
+        bool kept = false;
+        for (int k = 0; listed && k < n_keeps && !kept; k++) {
+            kept = strcmp(keeps[k], f->d_name) == 0;
+        }
+        if (kept || (!listed && recorder_is_protected(path))) {
+            continue;
+        }
+        strlcpy(best, f->d_name, sizeof(best));
+    }
+    bool failed = errno != 0;
+    closedir(sub);
+    if (failed) {
+        return -1;
+    }
+    if (best[0]) {
+        snprintf(out, len, "%s/%s", dir, best);
+        // The listing said it has no marker; the card is asked once more, about this one
+        // recording, before it can be deleted. A marker added a moment ago still counts.
+        if (recorder_is_protected(out)) {
+            out[0] = 0;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int find_oldest(char *out, size_t len)
+{
+    char after[32] = "";                                      // day folders up to this one have nothing deletable
+    bool started = false;
+    out[0] = 0;
+    for (;;) {
+        // The earliest day folder later than `after` ("unsynced" ranks before every date).
+        char next[32] = "";
+        bool found = false;
+        DIR *root = opendir(REC_DIR);
+        if (!root) {
+            return -1;                                        // the card could not be read
+        }
+        struct dirent *d;
+        errno = 0;
+        while ((d = readdir(root)) != NULL) {
+            if (d->d_type != DT_DIR || strlen(d->d_name) >= sizeof(next)) {
+                continue;
+            }
+            const char *rank = strcmp(d->d_name, "unsynced") == 0 ? "" : d->d_name;
+            if (started && strcmp(rank, after) <= 0) {
+                continue;
+            }
+            if (!found || strcmp(rank, next) < 0) {
+                found = true;
+                strlcpy(next, rank, sizeof(next));
+            }
+        }
+        bool failed = errno != 0;
+        closedir(root);
+        if (failed) {
+            return -1;
+        }
+        if (!found) {
+            return 0;                                         // every day looked at: nothing can be deleted
+        }
+        char dir[96];
+        snprintf(dir, sizeof(dir), REC_DIR "/%s", next[0] ? next : "unsynced");
+        if (oldest_in_day(dir, out, len) != 0) {
+            return -1;
+        }
+        if (out[0]) {
+            return 0;
+        }
+        started = true;
+        strlcpy(after, next, sizeof(after));
+    }
+}
+
+#if CONFIG_SHED_TEST_MAX_FILES > 0
+// Test builds only: how many recordings the card holds (slow; it visits every folder).
+static int count_recordings(void)
+{
+    int count = 0;
+    DIR *root = opendir(REC_DIR);
+    struct dirent *d;
+    while (root && (d = readdir(root)) != NULL) {
         char dir[300];
         snprintf(dir, sizeof(dir), REC_DIR "/%s", d->d_name);
-        bool unsynced = strcmp(d->d_name, "unsynced") == 0;
-        const char *rank = unsynced ? "" : d->d_name;        // "" sorts before any date
-        DIR *sub = opendir(dir);
-        if (!sub) {
-            closedir(root);
-            return -1;                                        // an unreadable day might hold the oldest file
-        }
+        DIR *sub = d->d_type == DT_DIR ? opendir(dir) : NULL;
         struct dirent *f;
-        while ((f = readdir(sub)) != NULL) {
+        while (sub && (f = readdir(sub)) != NULL) {
             size_t n = strlen(f->d_name);
-            if (n < 5 || strcmp(f->d_name + n - 4, ".wav") != 0) {
-                continue;
-            }
-            count++;
-            char path[600];
-            snprintf(path, sizeof(path), "%s/%s", dir, f->d_name);
-            if (strcmp(path, s_st.current_file) == 0 || is_pending(path) || recorder_is_protected(path)) {
-                continue;
-            }
-            int c = have_best ? strcmp(rank, best_rank) : -1;
-            if (c < 0 || (c == 0 && strcmp(f->d_name, best_file) < 0)) {
-                have_best = true;
-                strlcpy(best_rank, rank, sizeof(best_rank));
-                strlcpy(best_dir, d->d_name, sizeof(best_dir));
-                strlcpy(best_file, f->d_name, sizeof(best_file));
-            }
+            count += n > 4 && strcmp(f->d_name + n - 4, ".wav") == 0;
         }
-        closedir(sub);
+        if (sub) {
+            closedir(sub);
+        }
     }
-    closedir(root);
-    if (have_best) {
-        snprintf(out, len, REC_DIR "/%s/%s", best_dir, best_file);
-    } else {
-        out[0] = 0;
+    if (root) {
+        closedir(root);
     }
     return count;
 }
+#endif
 
 // A day folder with no recordings left: remove the loudness file and the folder.
 void recorder_tidy_day(const char *day_dir)
@@ -629,12 +732,15 @@ void recorder_oldest(char *out, size_t len)
     find_oldest(out, len);
 }
 
-static void make_room(void)
+// With one_more, deletes the oldest recording even if the card reports enough room:
+// used when the free space is there but in pieces (see open_next_file).
+static void make_room(bool one_more)
 {
     // Keep room for the new file plus one more, so preallocation always finds contiguous space.
     const uint64_t need = 2ULL * (WAV_HEADER + FILE_DATA_BYTES) + 64ULL * 1024 * 1024;
     for (int guard = 0; guard < 500; guard++) {
         uint64_t total = 0, free_bytes = 0;
+        int64_t t0 = esp_timer_get_time();
         // Never delete on a doubtful reading: a card that cannot say how full it is
         // must not be treated as full.
         if (TEST_FAILS(s_fail_info) || esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_bytes) != ESP_OK ||
@@ -644,16 +750,21 @@ static void make_room(void)
         }
         s_st.card_total_mb = total >> 20;
         s_st.card_free_mb = free_bytes >> 20;
+        bool over_limit = false;
+#if CONFIG_SHED_TEST_MAX_FILES > 0
+        over_limit = count_recordings() >= CONFIG_SHED_TEST_MAX_FILES;
+#endif
+        if (free_bytes >= need && !over_limit && !one_more) {
+            return;                                           // the usual case: nothing to look for
+        }
+        one_more = false;
         char oldest[128];
-        int count = find_oldest(oldest, sizeof(oldest));
-        if (count < 0) {
+        int64_t t1 = esp_timer_get_time();
+        if (find_oldest(oldest, sizeof(oldest)) < 0) {
             storage_failed("could not list the recordings; nothing deleted");
             return;
         }
-        bool over_limit = CONFIG_SHED_TEST_MAX_FILES > 0 && count >= CONFIG_SHED_TEST_MAX_FILES;
-        if (free_bytes >= need && !over_limit) {
-            return;
-        }
+        int64_t t2 = esp_timer_get_time();
         if (!oldest[0]) {
             storage_failed("the card is full of protected recordings; nothing can be deleted to make room");
             return;
@@ -663,7 +774,8 @@ static void make_room(void)
             return;                                           // do not move on to newer files
         }
         s_st.files_deleted++;
-        ESP_LOGW(TAG, "retention: deleted %s", oldest);
+        ESP_LOGW(TAG, "retention: deleted %s (free space %d ms, find oldest %d ms, delete %d ms)", oldest,
+                 (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000), (int)((esp_timer_get_time() - t2) / 1000));
         *strrchr(oldest, '/') = 0;
         recorder_tidy_day(oldest);
     }
@@ -777,7 +889,7 @@ static void capture_task(void *arg)
             }
         }
         if (!ring_put((const uint8_t *)block, sizeof(block))) {
-            s_st.overrun_frames += CAPTURE_FRAMES;            // writer fell 20 s behind: audio lost
+            s_st.overrun_frames += CAPTURE_FRAMES;            // writer fell 43 s behind: audio lost
             event_note("audio lost: the card could not keep up");
         }
         s_frames_captured += CAPTURE_FRAMES;
@@ -790,7 +902,16 @@ static void capture_task(void *arg)
 
 static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsynced_name)
 {
-    make_room();
+    int64_t t0 = esp_timer_get_time();
+    // Once a search for unbroken space has failed, the free space is in pieces and the
+    // search would fail again (about 7 seconds each time), so the oldest recording goes
+    // first instead. Tried afresh after a restart, or once the card has plenty of room.
+    static bool in_pieces;
+    if (in_pieces && s_st.card_free_mb > 2048) {
+        in_pieces = false;
+    }
+    make_room(in_pieces);
+    int64_t t1 = esp_timer_get_time();
     // The next sample to be written was captured this long ago: whatever is still
     // waiting in the buffer. Working back from now, rather than counting samples
     // from start-up, keeps names right even if audio was ever lost.
@@ -802,9 +923,18 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     }
     esp_err_t err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
     if (err != ESP_OK) {
-        // No contiguous run available: fall back to an ordinary growing file.
-        ESP_LOGW(TAG, "preallocation failed (%s), using a growing file", esp_err_to_name(err));
+        // Enough free space, but not in one piece (recordings cut short by restarts
+        // leave gaps). The oldest recording is normally one whole piece, so removing
+        // it makes a place; if that does not work either, an ordinary growing file does.
+        ESP_LOGW(TAG, "no unbroken space for the next recording (%s): removing the oldest to make some", esp_err_to_name(err));
+        in_pieces = true;
+        make_room(true);
+        err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "still none (%s), using a growing file", esp_err_to_name(err));
+        }
     }
+    int64_t t2 = esp_timer_get_time();
     int fd = open(path, O_WRONLY | O_CREAT, 0664);
     if (fd < 0) {
         ESP_LOGE(TAG, "cannot open %s: errno %d", path, errno);
@@ -823,6 +953,10 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     s_st.current_bytes = 0;
     s_st.files_started++;
     ESP_LOGI(TAG, "recording to %s", path);
+    s_st.max_change_ms = (esp_timer_get_time() - t0) / 1000 > s_st.max_change_ms ? (esp_timer_get_time() - t0) / 1000 : s_st.max_change_ms;
+    ESP_LOGW(TAG, "RESULT file change took %d ms: making room %d, reserving space %d, opening %d; %u KB waiting in the buffer",
+             (int)((esp_timer_get_time() - t0) / 1000), (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000),
+             (int)((esp_timer_get_time() - t2) / 1000), (unsigned)(ring_used() / 1024));
     *unsynced_name = !dated;                                  // needs a proper name once the time is known
     return fd;
 }

@@ -317,7 +317,7 @@ static esp_err_t h_status(httpd_req_t *req)
         "{\"uptime_s\":%lld,\"time\":\"%s\",\"recording\":%s,\"paused\":%s,\"pause_reason\":%d,\"pause_end\":%lld,\"mic_fault\":%d,"
         "\"current_file\":\"%s\",\"current_file_s\":%.1f,\"captured_s\":%u,"
         "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
-        "\"overrun_frames\":%u,\"write_errors\":%u,\"storage_fault\":%s,\"max_write_ms\":%u,\"sync_age_s\":%d,"
+        "\"overrun_frames\":%u,\"write_errors\":%u,\"storage_fault\":%s,\"max_write_ms\":%u,\"max_change_ms\":%u,\"sync_age_s\":%d,"
         "\"buffer_used_kb\":%u,\"buffer_high_water_kb\":%u,\"buffer_size_kb\":%u,"
         "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
         "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
@@ -329,7 +329,7 @@ static esp_err_t h_status(httpd_req_t *req)
         cur, r.current_bytes / (double)REC_BYTES_PER_SECOND, (unsigned)r.seconds_captured,
         r.total_bytes / 1048576.0, (unsigned)r.files_started, (unsigned)r.files_completed, (unsigned)r.files_deleted,
         (unsigned)(r.overrun_frames + r.unsaved_frames), (unsigned)r.write_errors, r.storage_fault ? "true" : "false",
-        (unsigned)r.max_write_ms, r.last_sync_us ? (int)((esp_timer_get_time() - r.last_sync_us) / 1000000) : -1,
+        (unsigned)r.max_write_ms, (unsigned)r.max_change_ms, r.last_sync_us ? (int)((esp_timer_get_time() - r.last_sync_us) / 1000000) : -1,
         (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
         (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
