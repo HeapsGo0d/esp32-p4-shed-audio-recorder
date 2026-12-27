@@ -1,3 +1,4 @@
+#include "clock.h"
 #include "events.h"
 #include "speech.h"
 #include "health.h"
@@ -123,6 +124,7 @@ static void health_task(void *arg)
             }
         }
         speech_housekeeping();
+        clock_checkpoint();
         if (s_alloc_fails != fails_logged) {
             fails_logged = s_alloc_fails;
             event_note("memory requests were refused (internal memory ran short)");

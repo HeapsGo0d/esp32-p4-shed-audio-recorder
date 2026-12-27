@@ -39,6 +39,8 @@ static const char *TAG = "recorder";
 #define JOURNAL_PATH   REC_DIR "/journal.bin"
 
 #define WAV_HEADER     REC_WAV_HEADER         // one sector, so audio writes stay sector-aligned
+#define SLOW_WRITE_MS  2000                   // a card write this long is noted in the event history
+#define SLOW_CHANGE_MS 10000                  // and so is a change of recording file this long
 #define RING_BYTES     (8 * 1024 * 1024)      // about 43 s of audio
 #define WRITE_CHUNK    (64 * 1024)            // one FAT cluster
 #define CAPTURE_FRAMES 960                    // 20 ms
@@ -953,7 +955,12 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     s_st.current_bytes = 0;
     s_st.files_started++;
     ESP_LOGI(TAG, "recording to %s", path);
-    s_st.max_change_ms = (esp_timer_get_time() - t0) / 1000 > s_st.max_change_ms ? (esp_timer_get_time() - t0) / 1000 : s_st.max_change_ms;
+    int change_ms = (esp_timer_get_time() - t0) / 1000;
+    s_st.max_change_ms = change_ms > s_st.max_change_ms ? change_ms : s_st.max_change_ms;
+    if (change_ms >= SLOW_CHANGE_MS) {
+        event_notef("slow change to a new recording: %.1f s (making room %.1f, finding space %.1f)%s", change_ms / 1000.0,
+                    (t1 - t0) / 1e6, (t2 - t1) / 1e6, err != ESP_OK ? ", no unbroken space" : "");
+    }
     ESP_LOGW(TAG, "RESULT file change took %d ms: making room %d, reserving space %d, opening %d; %u KB waiting in the buffer",
              (int)((esp_timer_get_time() - t0) / 1000), (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000),
              (int)((esp_timer_get_time() - t2) / 1000), (unsigned)(ring_used() / 1024));
@@ -1177,6 +1184,11 @@ static void writer_task(void *arg)
         int64_t ms = (esp_timer_get_time() - a) / 1000;
         if (ms > s_st.max_write_ms) {
             s_st.max_write_ms = ms;
+        }
+        if (ms >= SLOW_WRITE_MS) {
+            // Worth knowing when: the card's own pauses, or something else using it.
+            event_notef("slow card write: %.1f s (%u s of audio waiting)", ms / 1000.0,
+                        (unsigned)(ring_used() / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME)));
         }
         // Only audio that really reached the card is counted.
         in_file += done;

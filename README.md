@@ -140,13 +140,17 @@ free space is in pieces (recordings cut short by restarts leave gaps), looking f
 unbroken stretch takes about 7 seconds before the oldest recording is removed to
 make one. That is well inside the buffer, and it happens once per start-up: after
 that the oldest recording is removed first and the change takes about a second. `max_change_ms` in `/api/status` is the
-longest change since start-up.
+longest change since start-up. A card write over 2 seconds, or a change over 10, is
+noted in Recent events with its time.
 
 ## When the clock is unknown
 
 The board has no battery clock. From power-up until it reaches a time server over Wi-Fi
 (usually a few seconds, but indefinitely if Wi-Fi is down) it does not know the time or
-date. A restart without a power cut keeps the time. While the clock is unknown:
+date. A restart without a power cut keeps the time: the recorder notes it every few
+seconds in memory that survives a restart, because the chip's own carried-over clock
+runs about 0.4% fast (9.7 minutes after 40 hours, which once misnamed a recording).
+While the clock is unknown:
 
 - **Recording carries on.** Files go to `rec/unsynced/` named by start-up count and
   sequence (`b0214_0001.wav`). Once the time is known they are renamed to their proper
