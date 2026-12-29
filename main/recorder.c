@@ -40,6 +40,7 @@ static const char *TAG = "recorder";
 
 #define WAV_HEADER     REC_WAV_HEADER         // one sector, so audio writes stay sector-aligned
 #define SLOW_WRITE_MS  2000                   // a card write this long is noted in the event history
+#define NO_SEARCH_HOURS 6                     // after failing to find unbroken space, wait this long to look again
 #define SLOW_CHANGE_MS 10000                  // and so is a change of recording file this long
 #define RING_BYTES     (8 * 1024 * 1024)      // about 43 s of audio
 #define WRITE_CHUNK    (64 * 1024)            // one FAT cluster
@@ -905,14 +906,15 @@ static void capture_task(void *arg)
 static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsynced_name)
 {
     int64_t t0 = esp_timer_get_time();
-    // Once a search for unbroken space has failed, the free space is in pieces and the
-    // search would fail again (about 7 seconds each time), so the oldest recording goes
-    // first instead. Tried afresh after a restart, or once the card has plenty of room.
-    static bool in_pieces;
-    if (in_pieces && s_st.card_free_mb > 2048) {
-        in_pieces = false;
-    }
-    make_room(in_pieces);
+    // Reserving an unbroken stretch for the whole recording keeps it in one piece, but
+    // when the free space is in pieces the search fails, and takes about 7 seconds to
+    // do so. That state lasts for days (recordings written in pieces leave pieces behind
+    // when they are removed), so after a failure the search is left alone for a while
+    // and recordings are written as ordinary growing files in the meantime.
+    static int64_t no_search_until;
+    static bool oldest_first;                 // removing the oldest first is what made a place last time
+    bool search = t0 >= no_search_until;
+    make_room(search && oldest_first);
     int64_t t1 = esp_timer_get_time();
     // The next sample to be written was captured this long ago: whatever is still
     // waiting in the buffer. Working back from now, rather than counting samples
@@ -923,17 +925,28 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
         mkdir(UNSYNCED_DIR, 0775);
         snprintf(path, len, UNSYNCED_DIR "/b%04u_%04u.wav", (unsigned)s_boot_count, (unsigned)++s_file_seq);
     }
-    esp_err_t err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
-    if (err != ESP_OK) {
-        // Enough free space, but not in one piece (recordings cut short by restarts
-        // leave gaps). The oldest recording is normally one whole piece, so removing
-        // it makes a place; if that does not work either, an ordinary growing file does.
-        ESP_LOGW(TAG, "no unbroken space for the next recording (%s): removing the oldest to make some", esp_err_to_name(err));
-        in_pieces = true;
-        make_room(true);
+    esp_err_t err = ESP_FAIL;
+    if (search) {
         err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
+        if (err != ESP_OK && no_search_until == 0 && !oldest_first) {
+            // The first failure: the oldest recording is often one whole piece, so
+            // removing it may make a place, and if it does the oldest goes first from
+            // then on. Later failures do not try this, which keeps them to one search.
+            ESP_LOGW(TAG, "no unbroken space for the next recording (%s): removing the oldest to make some", esp_err_to_name(err));
+            make_room(true);
+            err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
+            oldest_first = err == ESP_OK;
+        }
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "still none (%s), using a growing file", esp_err_to_name(err));
+            ESP_LOGW(TAG, "no unbroken space (%s), using growing files for the next %d hours", esp_err_to_name(err), NO_SEARCH_HOURS);
+            if (no_search_until == 0) {
+                event_note("no unbroken space on the card: recordings are being written in pieces");
+            }
+            no_search_until = esp_timer_get_time() + NO_SEARCH_HOURS * 3600LL * 1000000;
+            oldest_first = true;              // the next look, hours from now, is one search after removing the oldest
+        } else if (no_search_until != 0) {
+            event_note("unbroken space on the card again: recordings are whole once more");
+            no_search_until = 0;
         }
     }
     int64_t t2 = esp_timer_get_time();
@@ -959,7 +972,7 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     s_st.max_change_ms = change_ms > s_st.max_change_ms ? change_ms : s_st.max_change_ms;
     if (change_ms >= SLOW_CHANGE_MS) {
         event_notef("slow change to a new recording: %.1f s (making room %.1f, finding space %.1f)%s", change_ms / 1000.0,
-                    (t1 - t0) / 1e6, (t2 - t1) / 1e6, err != ESP_OK ? ", no unbroken space" : "");
+                    (t1 - t0) / 1e6, (t2 - t1) / 1e6, search && err != ESP_OK ? ", none found" : "");
     }
     ESP_LOGW(TAG, "RESULT file change took %d ms: making room %d, reserving space %d, opening %d; %u KB waiting in the buffer",
              (int)((esp_timer_get_time() - t0) / 1000), (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000),

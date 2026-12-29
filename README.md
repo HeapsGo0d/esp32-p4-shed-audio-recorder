@@ -137,9 +137,22 @@ Now the search reads only the oldest day's folder and learns which recordings ar
 protected from the folder listing (56 ms on the same card), it is skipped when the
 card has room, and the buffer holds 43 seconds. One slower case remains: when the
 free space is in pieces (recordings cut short by restarts leave gaps), looking for an
-unbroken stretch takes about 7 seconds before the oldest recording is removed to
-make one. That is well inside the buffer, and it happens once per start-up: after
-that the oldest recording is removed first and the change takes about a second. `max_change_ms` in `/api/status` is the
+unbroken stretch takes about 7 seconds and finds none. The first time, the oldest
+recording is removed and the search repeated; if that makes a place, the oldest is
+removed first from then on and a change takes about a second.
+
+If it does not, the recorder stops looking for 6 hours and writes ordinary growing
+files, which fit into the pieces. A 50-hour run (28 to 30 December 2026) showed why:
+the recordings then being removed had themselves been written in pieces a week
+earlier, so removing them never left an unbroken stretch, and every change for
+5 hours spent 14 seconds on two failed searches (no audio was lost; 2.7 MB of the
+8 MB buffer was the most waiting). Recordings written in pieces leave pieces behind
+in their turn, so a card in this state stays in it for days or longer; the look
+every 6 hours costs one 7-second search. Recent events notes when the state begins
+and ends. Growing files play and repair the same way; card writes were no slower
+(605 ms at most). Formatting the card is the only quick way back to whole files.
+
+`max_change_ms` in `/api/status` is the
 longest change since start-up. A card write over 2 seconds, or a change over 10, is
 noted in Recent events with its time.
 
