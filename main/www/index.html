@@ -1102,6 +1102,9 @@ async function start() {
 
 setInterval(() => { if (!$('app').hidden) refreshStatus().catch(() => {}); }, 5000);
 setInterval(() => { if (!$('app').hidden) refreshDays().catch(() => {}); }, 60000);
+// Recent events is kept up to date while it is open (it used to load only when opened,
+// so a restart a moment ago did not show until it was closed and opened again).
+setInterval(() => { if (!$('app').hidden && $('evt').open) drawEvents().catch(() => {}); }, 15000);
 start();
 </script>
 </body>
