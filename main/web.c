@@ -1287,6 +1287,9 @@ static esp_err_t h_mic_get(httpd_req_t *req)
     return httpd_resp_sendstr(req, out);
 }
 
+// The restart task writes the event history to the card before restarting, which needs
+// far more stack than the 2048 bytes it first had (that overflowed: a crash, not a restart).
+#define RESTART_STACK 6144
 static void restart_task(void *arg);
 
 // POST /api/mic?external=1&gain=24 -> save and restart to apply
@@ -1306,7 +1309,7 @@ static esp_err_t h_mic_post(httpd_req_t *req)
     if (audio_src_save(external, gain) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "gain must be 0 to 48 in steps of 6");
     }
-    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    xTaskCreate(restart_task, "restart", RESTART_STACK, NULL, 5, NULL);
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
@@ -1639,7 +1642,7 @@ static esp_err_t h_restart(httpd_req_t *req)
 {
     REQUIRE_AUTH(req);
     ESP_LOGW(TAG, "restart requested from the web page");
-    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    xTaskCreate(restart_task, "restart", RESTART_STACK, NULL, 5, NULL);
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
@@ -1659,7 +1662,7 @@ static esp_err_t h_format(httpd_req_t *req)
         nvs_close(nvs);
     }
     ESP_LOGW(TAG, "card format requested, restarting");
-    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    xTaskCreate(restart_task, "restart", RESTART_STACK, NULL, 5, NULL);
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 

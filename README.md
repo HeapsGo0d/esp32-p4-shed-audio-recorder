@@ -91,6 +91,34 @@ and password changes. It is kept in `/sdcard/events.log` (about the last thousan
 previous file is `events.old`), so it survives restarts. A fault that repeats is noted
 once every ten minutes rather than every time.
 
+### Crashes
+
+If the software crashes, the chip writes a record of it to its own flash (the 1 MB
+`coredump` partition; a record is about 30 KB) before restarting. At the next start-up
+`main/crash.c` reads it and adds a line to Recent events such as
+
+    crash in task crashtest at 0x4fc1a028 (from 0x4000f036): stack overflow
+
+and appends the detail (registers and the top 1 KB of the crashing task's stack) to
+`/sdcard/crash.log`, then clears the record. The two addresses become function names
+with the `.elf` of the firmware that crashed, so keep `build/shed_recorder.elf` for
+whatever is on the board:
+
+    riscv32-esp-elf-addr2line -f -e build/shed_recorder.elf 0x4fc1a028 0x4000f036
+
+The first address is often inside a library routine; the second is what called it.
+
+This was added after a crash on 30 December 2026 that left nothing but "software
+crash". It followed saving a microphone setting, and the likely cause (not reproduced
+before the fix) is that the task which restarts the board wrote the event history to
+the card on a 2 KB stack; it now has 6 KB. Tested on 31 December with a test build: a
+restart asked for from the page is logged as "restart requested", and a deliberate
+stack overflow and a deliberate write to a bad address were each recorded, shown in
+Recent events and decoded to the right function. Adding the partition changes the
+flash layout, so a board flashed before this needs flashing over USB once; a firmware
+update from the page does not add it (not tested; the crash line should then simply
+be absent).
+
 ### Internal memory
 
 The chip's internal memory is what the card and the Wi-Fi link depend on, and only part
@@ -201,6 +229,7 @@ The time zone is fixed to Adelaide (`ACST-9:30ACDT`, in `main/clock.c`); change 
 | `main/live.c` | Live listening over WebSocket |
 | `main/net.c` | Wi-Fi, setup hotspot, `sound.local` |
 | `main/ota.c` | Firmware update with automatic fall-back |
+| `main/events.c`, `main/crash.c` | Event history; the record of the last crash |
 | `main/sdcard.c`, `main/audio_src.c`, `main/clock.c` | Card, microphone input, time |
 | `main/stress.c` | Card write test and outage rehearsal (developer use) |
 | `c6_firmware/` | Firmware for the on-board Wi-Fi chip |

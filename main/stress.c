@@ -364,6 +364,32 @@ static esp_err_t h_tasks(httpd_req_t *req)
     free(out);
     return err;
 }
+
+// GET /dev/crash?kind=stack|null: crash on purpose, to check the crash record.
+static void crash_stack_task(void *arg)
+{
+    volatile char big[4096];                                  // far more than this task's stack
+    memset((char *)big, 1, sizeof(big));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelete(NULL);
+}
+static esp_err_t h_crash(httpd_req_t *req)
+{
+    if (!web_authed(req)) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "login required");
+    }
+    char q[24] = "";
+    httpd_req_get_url_query_str(req, q, sizeof(q));
+    httpd_resp_sendstr(req, "crashing\n");
+    vTaskDelay(pdMS_TO_TICKS(300));
+    if (strstr(q, "stack")) {
+        xTaskCreate(crash_stack_task, "crashtest", 2048, NULL, 5, NULL);
+    } else {
+        volatile int *p = NULL;
+        *p = 1;
+    }
+    return ESP_OK;
+}
 #endif
 
 #endif // CONFIG_SHED_TEST_HOOKS
@@ -382,6 +408,7 @@ void stress_register(httpd_handle_t srv)
         { .uri = "/dev/offline", .method = HTTP_GET, .handler = h_offline },
         { .uri = "/dev/fail", .method = HTTP_GET, .handler = h_fail },
         { .uri = "/dev/tasks", .method = HTTP_GET, .handler = h_tasks },
+        { .uri = "/dev/crash", .method = HTTP_GET, .handler = h_crash },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(srv, &uris[i]);

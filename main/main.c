@@ -10,6 +10,7 @@
 
 #include "c6_update.h"
 #include "clock.h"
+#include "crash.h"
 #include "net.h"
 #include "ota.h"
 #include "recorder.h"
@@ -56,6 +57,7 @@ void app_main(void)
         }
     }
     health_start();
+    crash_report();
     event_notef("started: %s (build %s)", web_restart_reason(), ota_build());
     speech_start();
     ota_confirm_when_healthy(sd == ESP_OK);
