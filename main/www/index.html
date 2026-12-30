@@ -152,6 +152,7 @@ details.more dd { margin: 0; }
       <div id="speechrow" hidden style="margin-top:8px">
         <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--speech);margin-right:4px"></span><span id="speechtext"></span>
         <button id="speechprev">◀ Previous speech</button> <button id="speechnext">Next speech ▶</button>
+        <label for="spsens" title="How much of a 10-second piece must sound like speech before it is marked. Brief sounds (clicks, ticks, a door) fill only a little of it.">Speech marks <select id="spsens"><option value="5">show more (5%)</option><option value="10">normal (10%)</option><option value="20">ignore brief sounds (20%)</option><option value="40">only clear speech (40%)</option></select></label>
         <div id="scanrow" hidden style="margin-top:6px"><span id="scantext"></span> <button id="scango">Look for speech in them</button><button id="scanstop" hidden>Stop</button></div>
       </div>
       <div class="marks" id="marks"></div>
@@ -276,7 +277,6 @@ details.more dd { margin: 0; }
   <div id="playopts" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:2px 0 6px">
     <label for="rate">Speed <select id="rate"><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label>
     <label id="sponlylabel"><input type="checkbox" id="sponly"> Speech only (skip the rest)</label>
-    <label for="spsens" title="How much of a 10-second piece must sound like speech before it is marked. Brief sounds (clicks, ticks, a door) fill only a little of it.">Speech marks <select id="spsens"><option value="5">show more (5%)</option><option value="10">normal (10%)</option><option value="20">ignore brief sounds (20%)</option><option value="40">only clear speech (40%)</option></select></label>
     <span id="playmsg" style="color:var(--muted)"></span>
   </div>
   <audio id="audio" controls preload="none"></audio>
