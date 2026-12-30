@@ -21,3 +21,9 @@ void speech_scan_stop(void);
 void speech_scan_status(bool *busy, const char **day, int *done, int *total, const char **note);
 // Housekeeping for the scan; call every few seconds from a task with an ordinary stack.
 void speech_housekeeping(void);
+
+#ifdef CONFIG_SHED_TEST_HOOKS
+// Test builds: run a detector with other settings over one recording (nothing is written).
+bool speech_try_start(const char *path, int mode, int min_speech_ms, int min_noise_ms, float thr, float energy, int gain);
+size_t speech_try_result(char *out, size_t len);
+#endif

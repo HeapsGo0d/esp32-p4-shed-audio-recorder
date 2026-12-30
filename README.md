@@ -82,6 +82,34 @@ the recorder works as before and speech marking simply stays off.
 
 A scan that a restart interrupts carries on by itself a minute after start-up.
 
+### Brief sounds marked as speech
+
+With the gain at 12 dB, a hard drive ticking near the microphones was marked as speech
+all night (30 to 31 December 2026): 130 to 210 ten-second pieces an hour had some
+"speech" in them, against almost none at 0 dB. A test build (`/dev/vad`) replayed three
+15-minute recordings through the detector with other settings; figures are ten-second
+pieces at least 10% speech, of 90:
+
+| Setting | Speech (30 Dec 10:26) | Ticks (31 Dec 03:20) | Evening (30 Dec 21:21) |
+| --- | --- | --- | --- |
+| sound must last 96 ms (the library's figure, as before) | 43 | 5 | 23 |
+| 320 ms (now) | 38 | 0 | 7 |
+| 480 ms | 34 | 0 | 1 |
+| 96 ms, threshold 0.9 instead of 0.5 | 36 | 0 | 3 |
+| 320 ms, threshold 0.8 | 32 | 0 | 1 |
+| 96 ms, mode 3 | 47 | 37 | 55 |
+
+So the detector now wants 320 ms (`MIN_SPEECH_MS` in `main/speech.c`). The "speech"
+recording was chosen because its marks were strong (up to 97%); nobody has listened to
+any of the three, and what the evening one holds is not known. Marks already on the
+card were made with the old setting and are not remade. Higher modes lower the
+threshold (mode 3 uses 0.2): they mark more, not less.
+
+For marks already made, the page's "Speech marks" choice sets how much of a ten-second
+piece must be speech before it is shown (5, 10, 20 or 40%; 10% as before). It re-reads
+the marks on the card, so nothing is scanned again. At 20%, last night's 155 tick
+pieces between midnight and 07:00 become 7.
+
 ## Recent events
 
 The page's "Recent events" list is a short history of things worth knowing afterwards:

@@ -4,6 +4,7 @@
 #include "net.h"
 #include "recorder.h"
 #include "web.h"
+#include "speech.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -390,6 +391,40 @@ static esp_err_t h_crash(httpd_req_t *req)
     }
     return ESP_OK;
 }
+
+// GET /dev/vad?file=rec/2026-12-31/x.wav&ms=96&noise=320&mode=0&thr=0&energy=0&gain=1 starts a trial of
+// detector settings on one recording; GET /dev/vad alone reports how it went.
+static esp_err_t h_vad(httpd_req_t *req)
+{
+    if (!web_authed(req)) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "login required");
+    }
+    char q[256] = "", file[96] = "", v[16];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && httpd_query_key_value(q, "file", file, sizeof(file)) == ESP_OK) {
+        int ms = 96, noise = 320, mode = 0, gain = 1;
+        float thr = 0, energy = 0;
+        if (httpd_query_key_value(q, "ms", v, sizeof(v)) == ESP_OK) ms = atoi(v);
+        if (httpd_query_key_value(q, "noise", v, sizeof(v)) == ESP_OK) noise = atoi(v);
+        if (httpd_query_key_value(q, "mode", v, sizeof(v)) == ESP_OK) mode = atoi(v);
+        if (httpd_query_key_value(q, "gain", v, sizeof(v)) == ESP_OK) gain = atoi(v);
+        if (httpd_query_key_value(q, "thr", v, sizeof(v)) == ESP_OK) thr = atof(v);
+        if (httpd_query_key_value(q, "energy", v, sizeof(v)) == ESP_OK) energy = atof(v);
+        char path[128];
+        snprintf(path, sizeof(path), "/sdcard/%s", file);
+        if (strstr(file, "..") || !speech_try_start(path, mode, ms, noise, thr, energy, gain)) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "busy or bad file");
+        }
+    }
+    char *out = malloc(1024);
+    if (!out) {
+        return httpd_resp_send_500(req);
+    }
+    size_t n = speech_try_result(out, 1024);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, out, n);
+    free(out);
+    return err;
+}
 #endif
 
 #endif // CONFIG_SHED_TEST_HOOKS
@@ -409,6 +444,7 @@ void stress_register(httpd_handle_t srv)
         { .uri = "/dev/fail", .method = HTTP_GET, .handler = h_fail },
         { .uri = "/dev/tasks", .method = HTTP_GET, .handler = h_tasks },
         { .uri = "/dev/crash", .method = HTTP_GET, .handler = h_crash },
+        { .uri = "/dev/vad", .method = HTTP_GET, .handler = h_vad },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(srv, &uris[i]);

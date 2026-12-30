@@ -30,6 +30,13 @@ static const char *TAG = "speech";
 #define IN_RATE   48000
 #define BLOCK     480                    // 10 ms of input makes 160 samples at 16 kHz
 #define TAPS      48
+// How long a sound must last before the detector calls it speech, and how long a gap
+// before it calls it over. At the library's 96 ms, a hard drive ticking near the
+// microphones (gain 12 dB) was marked as speech all night; at 320 ms it was not, and a
+// recording with real speech kept 38 of its 43 marked pieces (measured 31 December 2026,
+// see README). Higher detector modes are MORE willing to call something speech, not less.
+#define MIN_SPEECH_MS 320
+#define MIN_NOISE_MS  320
 #define MIN_HEARD (5 * 16000)            // a 10-second slot counts only if at least half of it was heard
 
 static StreamBufferHandle_t s_audio;
@@ -146,7 +153,7 @@ static model_iface_data_t *new_detector(const esp_vadn_iface_t **vn_out)
     const esp_vadn_iface_t *vn = name ? esp_vadn_handle_from_name(name) : NULL;
     size_t before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     enhance_prefer_external(true);
-    model_iface_data_t *h = vn ? vn->create(name, VAD_MODE_0, 1, 96, 320) : NULL;
+    model_iface_data_t *h = vn ? vn->create(name, VAD_MODE_0, 1, MIN_SPEECH_MS, MIN_NOISE_MS) : NULL;
     enhance_prefer_external(false);
     if (h) {
         ESP_LOGI(TAG, "a speech detector (%s) took %d KB of internal memory", name,
@@ -477,3 +484,114 @@ void speech_start(void)
     // its stack in external memory.
     xTaskCreatePinnedToCoreWithCaps(speech_task, "speech", 24 * 1024, NULL, 6, NULL, 0, MALLOC_CAP_SPIRAM);
 }
+
+#ifdef CONFIG_SHED_TEST_HOOKS
+// ---- trying detector settings on a recording (test builds) -----------------------------
+// Runs a second detector with the given settings over one recording and reports what it
+// would have marked. Nothing is written to the card.
+static struct {
+    volatile bool busy;
+    char path[128], note[48];
+    int mode, min_speech_ms, min_noise_ms, gain;
+    float thr, energy, thr_used, took_s;
+    int seconds, stretches, n_slots;
+    uint8_t pct[128];
+} s_try;
+
+static void try_task(void *arg)
+{
+    srmodel_list_t *models = enhance_models();
+    char *name = models ? esp_srmodel_filter(models, ESP_VADN_PREFIX, NULL) : NULL;
+    const esp_vadn_iface_t *vn = name ? esp_vadn_handle_from_name(name) : NULL;
+    enhance_prefer_external(true);
+    model_iface_data_t *h = vn ? vn->create(name, (vad_mode_t)s_try.mode, 1, s_try.min_speech_ms, s_try.min_noise_ms) : NULL;
+    enhance_prefer_external(false);
+    uint8_t *raw = heap_caps_aligned_alloc(64, REC_BYTES_PER_SECOND, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    int16_t *in = heap_caps_calloc(TAPS + IN_RATE, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    int chunk = h ? vn->get_samp_chunksize(h) : 512;
+    int16_t *out = heap_caps_calloc(16000 + chunk, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    int fd = h && raw && in && out ? open(s_try.path, O_RDONLY) : -1;
+    if (fd < 0) {
+        strlcpy(s_try.note, h ? "cannot open the recording" : "no detector", sizeof(s_try.note));
+    } else {
+        if (s_try.thr > 0) {
+            vn->set_det_threshold(h, s_try.thr);
+        }
+        if (s_try.energy < 0) {
+            vn->set_energy_threshold(h, s_try.energy);
+        }
+        s_try.thr_used = vn->get_det_threshold(h);
+        int64_t t0 = esp_timer_get_time();
+        lseek(fd, REC_WAV_HEADER, SEEK_SET);
+        int have = 0, heard = 0, spoken = 0, sec = 0;
+        bool was = false;
+        while (read(fd, raw, REC_BYTES_PER_SECOND) == REC_BYTES_PER_SECOND) {
+            const int16_t *st = (const int16_t *)raw;
+            for (int k = 0; k < IN_RATE; k++) {
+                int v = st[k * 2] * s_try.gain;
+                in[TAPS + k] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+            }
+            have += decimate(in, IN_RATE, out + have);
+            int used = 0;
+            for (; have - used >= chunk; used += chunk) {
+                bool speech = vn->detect(h, out + used) == VAD_SPEECH;
+                heard += chunk;
+                spoken += speech ? chunk : 0;
+                s_try.stretches += speech && !was;
+                was = speech;
+            }
+            have -= used;
+            memmove(out, out + used, have * sizeof(int16_t));
+            if (++sec % 10 == 0 && s_try.n_slots < (int)sizeof(s_try.pct)) {
+                s_try.pct[s_try.n_slots++] = heard ? 100 * spoken / heard : 0;
+                heard = spoken = 0;
+            }
+            s_try.seconds = sec;
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        close(fd);
+        s_try.took_s = (esp_timer_get_time() - t0) / 1e6;
+        strlcpy(s_try.note, "finished", sizeof(s_try.note));
+    }
+    if (h) {
+        vn->destroy(h);
+    }
+    free(raw);
+    free(in);
+    free(out);
+    s_try.busy = false;
+    vTaskDeleteWithCaps(NULL);
+}
+
+bool speech_try_start(const char *path, int mode, int min_speech_ms, int min_noise_ms, float thr, float energy, int gain)
+{
+    if (s_try.busy) {
+        return false;
+    }
+    memset(&s_try, 0, sizeof(s_try));
+    s_try.busy = true;
+    strlcpy(s_try.path, path, sizeof(s_try.path));
+    s_try.mode = mode;
+    s_try.min_speech_ms = min_speech_ms;
+    s_try.min_noise_ms = min_noise_ms;
+    s_try.thr = thr;
+    s_try.energy = energy;
+    s_try.gain = gain < 1 ? 1 : gain;
+    if (xTaskCreatePinnedToCoreWithCaps(try_task, "speechtry", 24 * 1024, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_try.busy = false;
+        return false;
+    }
+    return true;
+}
+
+size_t speech_try_result(char *out, size_t len)
+{
+    size_t n = snprintf(out, len, "{\"busy\":%s,\"note\":\"%s\",\"seconds\":%d,\"took_s\":%.1f,\"thr\":%.3f,\"stretches\":%d,\"pct\":[",
+                        s_try.busy ? "true" : "false", s_try.note, s_try.seconds, s_try.took_s, s_try.thr_used, s_try.stretches);
+    for (int i = 0; i < s_try.n_slots && n + 8 < len; i++) {
+        n += snprintf(out + n, len - n, "%s%d", i ? "," : "", s_try.pct[i]);
+    }
+    n += snprintf(out + n, len - n, "]}");
+    return n;
+}
+#endif

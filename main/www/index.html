@@ -276,6 +276,7 @@ details.more dd { margin: 0; }
   <div id="playopts" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:2px 0 6px">
     <label for="rate">Speed <select id="rate"><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label>
     <label id="sponlylabel"><input type="checkbox" id="sponly"> Speech only (skip the rest)</label>
+    <label for="spsens" title="How much of a 10-second piece must sound like speech before it is marked. Brief sounds (clicks, ticks, a door) fill only a little of it.">Speech marks <select id="spsens"><option value="5">show more (5%)</option><option value="10">normal (10%)</option><option value="20">ignore brief sounds (20%)</option><option value="40">only clear speech (40%)</option></select></label>
     <span id="playmsg" style="color:var(--muted)"></span>
   </div>
   <audio id="audio" controls preload="none"></audio>
@@ -753,7 +754,11 @@ $('evt').addEventListener('toggle', () => { if ($('evt').open) drawEvents().catc
 
 // Speech marking: a slot counts as speech when at least a tenth of it (about a second) was.
 let speechData = null, speechRuns = [], tlDay = null;       // tlDay: the day tlData and speechData belong to
-const isSpeech = v => v >= 11;
+// A 10-second piece is stored as 1 + the percentage of it the detector called speech.
+// How much it takes to be marked is a choice made here, on the page, so changing it
+// re-reads the marks already on the card: nothing is scanned again.
+let speechMin = Number(localStorage.getItem('spsens')) || 10;
+const isSpeech = v => v > speechMin;
 function speechJump(dir) {
   const now = secsOf($('tfrom').value), t = isNaN(now) ? (dir > 0 ? -1 : 86400) : now;
   const r = dir > 0 ? speechRuns.find(r => r.start > t + 5) : [...speechRuns].reverse().find(r => r.start < t - 5);
@@ -920,6 +925,14 @@ function speechOnlyTick() {
   if (next.start >= zoom.start && next.start < zoom.start + zoom.seconds - 1) a.currentTime = Math.max(0, next.start - 2 - zoom.start);
   else goSpeech(next);
 }
+$('spsens').value = String(speechMin);
+$('spsens').onchange = () => {
+  speechMin = Number($('spsens').value) || 10;
+  localStorage.setItem('spsens', String(speechMin));
+  speechSummary();
+  drawTimeline();
+  drawZoom();
+};
 $('audio').addEventListener('timeupdate', speechOnlyTick);
 $('audio').addEventListener('ended', () => {
   if (!$('sponly').checked || !zoom || zoom.day !== day) return;
