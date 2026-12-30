@@ -139,7 +139,9 @@ card has room, and the buffer holds 43 seconds. One slower case remains: when th
 free space is in pieces (recordings cut short by restarts leave gaps), looking for an
 unbroken stretch takes about 7 seconds and finds none. The first time, the oldest
 recording is removed and the search repeated; if that makes a place, the oldest is
-removed first from then on and a change takes about a second.
+removed first from then on and a change takes about a second. A recording is only
+ever removed early like this while the card has under 2 GB free and the card's answer
+was "no unbroken stretch"; a failure for any other reason removes nothing.
 
 If it does not, the recorder stops looking for 6 hours and writes ordinary growing
 files, which fit into the pieces. A 50-hour run (28 to 30 December 2026) showed why:

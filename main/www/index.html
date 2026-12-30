@@ -905,12 +905,16 @@ function goSpeech(r, notBefore) {
   const f = dayFiles.filter(f => f.start < r.end && f.start + f.seconds > from).sort((a, b) => a.start - b.start)[0];
   playAt(f ? Math.min(Math.max(from, f.start), f.start + f.seconds - 1) : from);
 }
+// A stretch of speech that can be played: some recording still on the card holds part
+// of it later than notBefore. A stretch whose recording has gone, or whose last few
+// seconds run past the end of the recording just played, is passed over.
+const playable = (r, notBefore) => dayFiles.some(f => f.start < r.end && f.start + f.seconds > Math.max(r.start - 2, notBefore || 0));
 function speechOnlyTick() {
   const a = $('audio');
   if (!$('sponly').checked || !zoom || zoom.day !== day || playing !== zoom.url || a.paused || a.seeking) return;
   const t = zoom.start + a.currentTime;
   if (speechRuns.some(r => t >= r.start - 3 && t < r.end + 2)) return;
-  const next = speechRuns.find(r => r.start - 3 > t);
+  const next = speechRuns.find(r => r.start - 3 > t && playable(r, t));
   if (!next) { a.pause(); $('playmsg').textContent = 'No more speech on this day.'; return; }
   $('playmsg').textContent = '';
   if (next.start >= zoom.start && next.start < zoom.start + zoom.seconds - 1) a.currentTime = Math.max(0, next.start - 2 - zoom.start);
@@ -919,7 +923,7 @@ function speechOnlyTick() {
 $('audio').addEventListener('timeupdate', speechOnlyTick);
 $('audio').addEventListener('ended', () => {
   if (!$('sponly').checked || !zoom || zoom.day !== day) return;
-  const end = zoom.start + zoom.seconds, next = speechRuns.find(r => r.end > end + 1);   // carries on if speech runs across the join
+  const end = zoom.start + zoom.seconds, next = speechRuns.find(r => r.end > end + 1 && playable(r, end));   // carries on if speech runs across the join
   if (next) goSpeech(next, end); else $('playmsg').textContent = 'No more speech on this day.';
 });
 $('sponly').onchange = () => {

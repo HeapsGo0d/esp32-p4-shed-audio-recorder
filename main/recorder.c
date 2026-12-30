@@ -40,6 +40,7 @@ static const char *TAG = "recorder";
 
 #define WAV_HEADER     REC_WAV_HEADER         // one sector, so audio writes stay sector-aligned
 #define SLOW_WRITE_MS  2000                   // a card write this long is noted in the event history
+#define PLENTY_FREE_MB  2048                  // above this the card is not short of room: nothing is removed early
 #define NO_SEARCH_HOURS 6                     // after failing to find unbroken space, wait this long to look again
 #define SLOW_CHANGE_MS 10000                  // and so is a change of recording file this long
 #define RING_BYTES     (8 * 1024 * 1024)      // about 43 s of audio
@@ -274,13 +275,15 @@ typedef struct {
 } repair_t;
 static uint8_t s_repairs_waiting;        // how many are listed; saves looking when there are none
 
-static void repair_remember(const char *path, uint32_t data_bytes)
+static bool repair_remember(const char *path, uint32_t data_bytes)
 {
+    bool saved = false;
     repair_t r = { .data_bytes = data_bytes }, old;
     strlcpy(r.path, path, sizeof(r.path));
     nvs_handle_t nvs;
     if (nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
-        return;
+        ESP_LOGE(TAG, "RESULT could not list %s for repair", path);
+        return false;
     }
     int slot = -1;
     for (int i = 0; i < MAX_REPAIRS; i++) {
@@ -299,11 +302,14 @@ static void repair_remember(const char *path, uint32_t data_bytes)
         snprintf(key, sizeof(key), "fix%d", slot);
         if (nvs_set_blob(nvs, key, &r, sizeof(r)) == ESP_OK && nvs_commit(nvs) == ESP_OK) {
             s_repairs_waiting = 1;
+            saved = true;
         }
-    } else {
-        ESP_LOGE(TAG, "RESULT no room to list %s for repair", path);
+    }
+    if (!saved) {
+        ESP_LOGE(TAG, "RESULT could not list %s for repair%s", path, slot < 0 ? ": the list is full" : "");
     }
     nvs_close(nvs);
+    return saved;
 }
 
 // A listed recording has been given a new name: the list follows it.
@@ -480,7 +486,18 @@ static void recover(void)
         return;
     }
     struct stat st;
-    if (stat(j.path, &st) == 0) {
+    int found = stat(j.path, &st);
+    if (found != 0 && errno != ENOENT) {
+        // The card would not say whether the file is there. Only "no such file" means
+        // there is nothing to repair; anything else is listed, to be tried again.
+        ESP_LOGE(TAG, "RESULT could not look at %s (errno %d): it holds %u bytes of audio and is listed for repair",
+                 j.path, errno, (unsigned)j.data_bytes);
+        storage_failed("could not look at the recording interrupted by the last power cut");
+        if (!repair_remember(j.path, j.data_bytes)) {
+            event_note("a recording cut short by the restart could not be repaired or listed for repair");
+        }
+    }
+    if (found == 0) {
         // The journal is about to be reused by the next recording, so this is the
         // one chance to repair the interrupted file: try hard before giving up.
         bool repaired = false;
@@ -500,7 +517,9 @@ static void recover(void)
             ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
                      j.path, (unsigned)j.data_bytes, WAV_HEADER);
             snprintf(s_st.last_fault, sizeof(s_st.last_fault), "not repaired after a power cut: %.38s", j.path + strlen(REC_DIR) + 1);
-            repair_remember(j.path, j.data_bytes);
+            if (!repair_remember(j.path, j.data_bytes)) {
+                event_note("a recording cut short by the restart could not be repaired or listed for repair");
+            }
         }
         char to[96] = "";
         bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
@@ -572,8 +591,15 @@ static int oldest_in_day(const char *dir, char *out, size_t len)
     int n_keeps = 0;
     bool listed = keeps != NULL;                              // false: too many to list, ask the card instead
     struct dirent *f;
-    errno = 0;
-    while ((f = readdir(sub)) != NULL) {
+    bool failed = false;
+    for (;;) {
+        // errno is cleared before each call and read only when the call returns nothing:
+        // other calls in these loops (a marker that is not there) set it too.
+        errno = 0;
+        if ((f = readdir(sub)) == NULL) {
+            failed = errno != 0;
+            break;
+        }
         size_t n = strlen(f->d_name);
         if (n > 9 && strcmp(f->d_name + n - 9, ".wav.keep") == 0) {
             if (n - 5 >= sizeof(keep_name_t) || n_keeps >= MAX_KEEPS) {
@@ -584,15 +610,19 @@ static int oldest_in_day(const char *dir, char *out, size_t len)
             }
         }
     }
-    if (errno) {
+    if (failed) {
         closedir(sub);
         return -1;                                            // the listing stopped early: do not guess
     }
     // ...then the earliest recording without one.
     char best[64] = "";
     rewinddir(sub);
-    errno = 0;
-    while ((f = readdir(sub)) != NULL) {
+    for (;;) {
+        errno = 0;
+        if ((f = readdir(sub)) == NULL) {
+            failed = errno != 0;
+            break;
+        }
         size_t n = strlen(f->d_name);
         if (n < 5 || n >= sizeof(best) || strcmp(f->d_name + n - 4, ".wav") != 0 ||
             (best[0] && strcmp(f->d_name, best) >= 0)) {
@@ -612,7 +642,6 @@ static int oldest_in_day(const char *dir, char *out, size_t len)
         }
         strlcpy(best, f->d_name, sizeof(best));
     }
-    bool failed = errno != 0;
     closedir(sub);
     if (failed) {
         return -1;
@@ -914,7 +943,15 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     static int64_t no_search_until;
     static bool oldest_first;                 // removing the oldest first is what made a place last time
     bool search = t0 >= no_search_until;
-    make_room(search && oldest_first);
+    make_room(false);
+    // Removing a recording before it has to go is only for a card that is short of
+    // room. With plenty free (recordings deleted by hand, say) nothing goes early.
+    bool tight = s_st.card_free_mb < PLENTY_FREE_MB;
+    if (!tight) {
+        oldest_first = false;
+    } else if (search && oldest_first) {
+        make_room(true);
+    }
     int64_t t1 = esp_timer_get_time();
     // The next sample to be written was captured this long ago: whatever is still
     // waiting in the buffer. Working back from now, rather than counting samples
@@ -925,26 +962,36 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
         mkdir(UNSYNCED_DIR, 0775);
         snprintf(path, len, UNSYNCED_DIR "/b%04u_%04u.wav", (unsigned)s_boot_count, (unsigned)++s_file_seq);
     }
-    esp_err_t err = ESP_FAIL;
+    bool reserved = true;
     if (search) {
-        err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
-        if (err != ESP_OK && no_search_until == 0 && !oldest_first) {
+        // This call answers 0 or -1 with the reason in errno; EACCES is the card saying
+        // there is no unbroken stretch that long. Any other failure (no memory, a card
+        // error) says nothing about space: nothing is removed and nothing is concluded.
+        errno = 0;
+        reserved = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true) == ESP_OK;
+        bool no_space = !reserved && errno == EACCES;
+        if (!reserved && !no_space) {
+            ESP_LOGW(TAG, "could not reserve space for the next recording (errno %d), using a growing file", errno);
+        }
+        if (no_space && tight && no_search_until == 0 && !oldest_first) {
             // The first failure: the oldest recording is often one whole piece, so
             // removing it may make a place, and if it does the oldest goes first from
             // then on. Later failures do not try this, which keeps them to one search.
-            ESP_LOGW(TAG, "no unbroken space for the next recording (%s): removing the oldest to make some", esp_err_to_name(err));
+            ESP_LOGW(TAG, "no unbroken space for the next recording: removing the oldest to make some");
             make_room(true);
-            err = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true);
-            oldest_first = err == ESP_OK;
+            errno = 0;
+            reserved = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true) == ESP_OK;
+            no_space = !reserved && errno == EACCES;
+            oldest_first = reserved;
         }
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "no unbroken space (%s), using growing files for the next %d hours", esp_err_to_name(err), NO_SEARCH_HOURS);
+        if (no_space) {
+            ESP_LOGW(TAG, "no unbroken space, using growing files for the next %d hours", NO_SEARCH_HOURS);
             if (no_search_until == 0) {
                 event_note("no unbroken space on the card: recordings are being written in pieces");
             }
             no_search_until = esp_timer_get_time() + NO_SEARCH_HOURS * 3600LL * 1000000;
             oldest_first = true;              // the next look, hours from now, is one search after removing the oldest
-        } else if (no_search_until != 0) {
+        } else if (reserved && no_search_until != 0) {
             event_note("unbroken space on the card again: recordings are whole once more");
             no_search_until = 0;
         }
@@ -972,7 +1019,7 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     s_st.max_change_ms = change_ms > s_st.max_change_ms ? change_ms : s_st.max_change_ms;
     if (change_ms >= SLOW_CHANGE_MS) {
         event_notef("slow change to a new recording: %.1f s (making room %.1f, finding space %.1f)%s", change_ms / 1000.0,
-                    (t1 - t0) / 1e6, (t2 - t1) / 1e6, search && err != ESP_OK ? ", none found" : "");
+                    (t1 - t0) / 1e6, (t2 - t1) / 1e6, search && !reserved ? ", none found" : "");
     }
     ESP_LOGW(TAG, "RESULT file change took %d ms: making room %d, reserving space %d, opening %d; %u KB waiting in the buffer",
              (int)((esp_timer_get_time() - t0) / 1000), (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000),

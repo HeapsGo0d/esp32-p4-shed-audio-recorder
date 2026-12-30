@@ -16,6 +16,7 @@
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mdns.h"
@@ -178,6 +179,7 @@ static int best_signal_on_offer(void)
 static void supervisor_task(void *arg)
 {
     int offline_s = 0, online_s = 0, retry_s = 0, weak_s = 0;
+    int64_t next_look_us = 0;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
 
@@ -220,8 +222,11 @@ static void supervisor_task(void *arg)
             // most every ten minutes, since looking briefly interrupts the connection.
             int now = net_rssi();
             weak_s = now && now < WEAK_SIGNAL_DBM && !s_hotspot ? weak_s + 1 : 0;
-            if (weak_s >= 60) {
-                weak_s = -540;
+            if (weak_s >= 60 && esp_timer_get_time() >= next_look_us) {
+                // The ten minutes run from the last look whatever the signal does in
+                // between: one better reading must not bring the next look forward.
+                weak_s = 0;
+                next_look_us = esp_timer_get_time() + 600 * 1000000LL;
                 int best = best_signal_on_offer();
                 if (best && best >= now + STRONGER_BY_DB) {
                     ESP_LOGW(TAG, "RESULT signal %d dBm, but %d dBm is on offer: moving to the stronger access point", now, best);
