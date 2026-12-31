@@ -7,11 +7,11 @@
 <style>
 :root {
   --bg: #f4f5f2; --card: #ffffff; --ink: #1c211d; --muted: #667069; --line: #dfe3dc;
-  --accent: #2f6f4f; --accent-ink: #ffffff; --warn: #b3541e; --rec: #c2362b; --speech: #7a4fb5;
+  --accent: #2f6f4f; --accent-ink: #ffffff; --warn: #b3541e; --rec: #c2362b; --speech: #7a4fb5; --loud: #b8860b;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #141815; --card: #1d231f; --ink: #e8ece8; --muted: #9aa59d; --line: #2e3731;
-          --accent: #6fbf95; --accent-ink: #0f1511; --warn: #e39a66; --rec: #ef6a5e; --speech: #c3a4f0; }
+          --accent: #6fbf95; --accent-ink: #0f1511; --warn: #e39a66; --rec: #ef6a5e; --speech: #c3a4f0; --loud: #e6c04a; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -155,6 +155,11 @@ details.more dd { margin: 0; }
         <label for="spsens" title="How much of a 10-second piece must sound like speech before it is marked. Brief sounds (clicks, ticks, a door) fill only a little of it.">Speech marks <select id="spsens"><option value="5">show more (5%)</option><option value="10">normal (10%)</option><option value="20">ignore brief sounds (20%)</option><option value="40">only clear speech (40%)</option></select></label>
         <div id="scanrow" hidden style="margin-top:6px"><span id="scantext"></span> <button id="scango">Look for speech in them</button><button id="scanstop" hidden>Stop</button></div>
       </div>
+      <div id="loudrow" hidden style="margin-top:8px">
+        <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--loud);margin-right:4px"></span><span id="loudtext"></span>
+        <button id="loudprev">◀ Previous loud</button> <button id="loudnext">Next loud ▶</button>
+        <label for="loudmin" title="A 10-second piece counts as loud when its loudest instant reaches this level. 0 dB is the loudest the recording can hold. Nothing to do with speech: a bang, a door, an engine.">Loud is <select id="loudmin"><option value="0">off</option><option value="-40">-40 dB or more</option><option value="-30">-30 dB or more</option><option value="-20">-20 dB or more</option><option value="-12">-12 dB or more</option><option value="-6">-6 dB or more</option></select></label>
+      </div>
       <div class="marks" id="marks"></div>
     </div>
     <div class="tools" id="tools">
@@ -277,6 +282,7 @@ details.more dd { margin: 0; }
   <div id="playopts" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:2px 0 6px">
     <label for="rate">Speed <select id="rate"><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label>
     <label id="sponlylabel"><input type="checkbox" id="sponly"> Speech only (skip the rest)</label>
+    <label for="boost" title="Makes playback and live listening louder in this browser only. The recording itself is not changed.">Boost <select id="boost"><option value="0">off</option><option value="6">+6 dB</option><option value="12">+12 dB</option><option value="18">+18 dB</option><option value="24">+24 dB</option><option value="30">+30 dB</option></select></label>
     <span id="playmsg" style="color:var(--muted)"></span>
   </div>
   <audio id="audio" controls preload="none"></audio>
@@ -596,6 +602,7 @@ async function refreshFiles() {
   const keepTicks = new Set([...document.querySelectorAll('#files input:checked')].map(c => c.value));
   dayFiles = dated ? files.map(f => ({ ...f, start: startOf(f.name) })) : [];
   speechSummary();
+  loudSummary();
   refreshScan().catch(() => {});
   box.innerHTML = '';
   for (const f of files) {
@@ -719,6 +726,7 @@ async function refreshTimeline() {
   if (speech) speechData = speech; else if (!same) speechData = null;
   tlDay = day;
   speechSummary();
+  loudSummary();
   refreshScan().catch(() => {});
 
   dayMarks = marks;
@@ -759,6 +767,47 @@ let speechData = null, speechRuns = [], tlDay = null;       // tlDay: the day tl
 // re-reads the marks already on the card: nothing is scanned again.
 let speechMin = Number(localStorage.getItem('spsens')) || 10;
 const isSpeech = v => v > speechMin;
+// Loud moments: 10-second pieces whose loudest instant reaches a level chosen here. They
+// come from the loudness figures the chart already has (1 = full scale, each step half a
+// dB quieter, 0 = nothing recorded), so nothing is scanned and speech does not come into it.
+let loudMin = Number(localStorage.getItem('loudmin') ?? -20), loudRuns = [];
+const isLoud = v => loudMin < 0 && v > 0 && -(v - 1) / 2 >= loudMin;
+function loudSummary() {
+  loudRuns = [];
+  $('loudmin').value = String(loudMin);
+  $('loudrow').hidden = !tlData || !day || day === 'unsynced';
+  if ($('loudrow').hidden) return;
+  // As with speech: only where a recording still holds it, and pieces up to 30 seconds
+  // apart count as one moment.
+  const covered = new Uint8Array(8640);
+  for (const f of dayFiles) for (let i = Math.max(0, Math.floor(f.start / 10)); i * 10 < f.start + f.seconds && i < 8640; i++) covered[i] = 1;
+  for (let i = 0, last = -99; i < 8640; i++) {
+    if (!isLoud(tlData[i * 2]) || !covered[i]) continue;
+    if (i - last <= 4 && loudRuns.length) { const r = loudRuns[loudRuns.length - 1]; r.end = (i + 1) * 10; r.peak = Math.min(r.peak, tlData[i * 2]); }
+    else loudRuns.push({ start: i * 10, end: (i + 1) * 10, peak: tlData[i * 2] });
+    last = i;
+  }
+  const top = loudRuns.reduce((m, r) => Math.min(m, r.peak), 255);
+  $('loudtext').textContent = loudMin >= 0 ? 'Loud moments are not being marked '
+    : loudRuns.length ? `Loud: ${loudRuns.length} moment${loudRuns.length > 1 ? 's' : ''}, the loudest ${(-(top - 1) / 2).toFixed(0)} dB `
+    : `Nothing reached ${loudMin} dB on this day `;
+  $('loudprev').disabled = $('loudnext').disabled = !loudRuns.length;
+}
+function loudJump(dir) {
+  const now = secsOf($('tfrom').value), t = isNaN(now) ? (dir > 0 ? -1 : 86400) : now;
+  const r = dir > 0 ? loudRuns.find(r => r.start > t + 5) : [...loudRuns].reverse().find(r => r.start < t - 5);
+  if (r) goSpeech(r);                                        // starts a couple of seconds early, inside a recording
+  else $('toolmsg').textContent = dir > 0 ? 'No later loud moment on this day.' : 'No earlier loud moment on this day.';
+}
+$('loudnext').onclick = () => loudJump(1);
+$('loudprev').onclick = () => loudJump(-1);
+$('loudmin').onchange = () => {
+  loudMin = Number($('loudmin').value);
+  localStorage.setItem('loudmin', String(loudMin));
+  loudSummary();
+  drawTimeline();
+  drawZoom();
+};
 function speechJump(dir) {
   const now = secsOf($('tfrom').value), t = isNaN(now) ? (dir > 0 ? -1 : 86400) : now;
   const r = dir > 0 ? speechRuns.find(r => r.start > t + 5) : [...speechRuns].reverse().find(r => r.start < t - 5);
@@ -827,6 +876,7 @@ function drawTimeline(markAt) {
       if (speechData) for (let i = a; i < b && !said; i++) said = isSpeech(speechData[i]);
       g.fillStyle = col(said ? '--speech' : '--accent'); g.fillRect(x, base - y(sum / n), 1, y(sum / n));
       if (said) g.fillRect(x, 0, 1, 4);
+      if (isLoud(peak)) { g.fillStyle = col('--loud'); g.fillRect(x, 5, 1, 4); }
     }
   }
   g.fillStyle = col('--muted'); g.font = '11px system-ui, sans-serif'; g.textBaseline = 'bottom';
@@ -878,6 +928,7 @@ function drawZoom() {
     g.fillStyle = col('--line'); g.fillRect(a, base - y(peak), Math.max(1, b - a - 1), y(peak));
     g.fillStyle = col(said ? '--speech' : '--accent'); g.fillRect(a, base - y(avg), Math.max(1, b - a - 1), y(avg));
     if (said) g.fillRect(a, 0, Math.max(1, b - a - 1), 4);
+    if (isLoud(peak)) { g.fillStyle = col('--loud'); g.fillRect(a, 5, Math.max(1, b - a - 1), 4); }
   }
   g.fillStyle = col('--muted'); g.font = '11px system-ui, sans-serif'; g.textBaseline = 'bottom';
   const step = zoom.seconds > 600 ? 300 : zoom.seconds > 120 ? 60 : 10;
@@ -930,6 +981,7 @@ $('spsens').onchange = () => {
   speechMin = Number($('spsens').value) || 10;
   localStorage.setItem('spsens', String(speechMin));
   speechSummary();
+  loudSummary();
   drawTimeline();
   drawZoom();
 };
@@ -947,6 +999,36 @@ $('sponly').onchange = () => {
   }
 };
 
+// Boost: louder playback in this browser, leaving the recording as it is. The player's
+// sound is routed through a gain and then a limiter, so that a boosted bang is held
+// down instead of distorting. Set up at the first use (browsers only allow sound to be
+// started from a tap), and once set up the player always plays through it.
+let boostDb = Number(localStorage.getItem('boost')) || 0, boostCtx = null, boostGain = null;
+const boostFactor = () => Math.pow(10, boostDb / 20);
+function boostReady() {
+  if (!boostDb && !boostCtx) return;                         // never asked for: the player stays as the browser made it
+  try {
+    if (!boostCtx) {
+      boostCtx = new (window.AudioContext || window.webkitAudioContext)();
+      boostGain = boostCtx.createGain();
+      const limit = boostCtx.createDynamicsCompressor();
+      limit.threshold.value = -3; limit.knee.value = 0; limit.ratio.value = 20; limit.attack.value = 0.002; limit.release.value = 0.1;
+      boostCtx.createMediaElementSource($('audio')).connect(boostGain);
+      boostGain.connect(limit); limit.connect(boostCtx.destination);
+    }
+    boostGain.gain.value = boostFactor();
+    boostCtx.resume();
+  } catch (err) { $('playmsg').textContent = 'This browser cannot boost playback.'; }
+}
+$('boost').value = String(boostDb);
+$('boost').onchange = () => {
+  boostDb = Number($('boost').value) || 0;
+  localStorage.setItem('boost', String(boostDb));
+  boostReady();
+  if (liveGain) liveGain.gain.value = boostFactor();
+};
+$('audio').addEventListener('play', boostReady);
+
 function play(url, label, offset) {
   playing = url;
   $('playmsg').textContent = '';
@@ -958,7 +1040,7 @@ function play(url, label, offset) {
   a.src = url;
   a.defaultPlaybackRate = rateNow();                         // set before loading, or the new file starts at 1x
   a.addEventListener('loadedmetadata', () => { if (offset) a.currentTime = offset; a.playbackRate = rateNow(); }, { once: true });
-  a.play();
+  a.play().catch(() => {});                                  // replaced by the next choice before it began: nothing to report
   refreshFiles();
 }
 
@@ -1069,10 +1151,10 @@ $('livestereo').onchange = () => {
   localStorage.setItem('livestereo', $('livestereo').checked ? '1' : '0');
   if (liveWs) { stopLive(); $('livebtn').onclick(); }        // listening already: start again the new way
 };
-let liveWs = null, liveCtx = null, liveAt = 0;
+let liveWs = null, liveCtx = null, liveAt = 0, liveGain = null;
 function stopLive(msg) {
   if (liveWs) { liveWs.onclose = null; liveWs.close(); liveWs = null; }
-  if (liveCtx) { liveCtx.close(); liveCtx = null; }
+  if (liveCtx) { liveCtx.close(); liveCtx = null; liveGain = null; }
   $('livebtn').textContent = 'Listen live'; $('livebtn').className = '';
   $('livemsg').textContent = msg || '';
 }
@@ -1081,6 +1163,11 @@ $('livebtn').onclick = () => {
   $('audio').pause();
   liveCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
   liveCtx.resume();
+  liveGain = liveCtx.createGain();
+  liveGain.gain.value = boostFactor();
+  const liveLimit = liveCtx.createDynamicsCompressor();
+  liveLimit.threshold.value = -3; liveLimit.knee.value = 0; liveLimit.ratio.value = 20; liveLimit.attack.value = 0.002; liveLimit.release.value = 0.1;
+  liveGain.connect(liveLimit); liveLimit.connect(liveCtx.destination);
   liveAt = 0;
   const ch = $('livestereo').checked ? 2 : 1;
   liveWs = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/live${ch === 2 ? '?stereo=1' : ''}`);
@@ -1094,7 +1181,7 @@ $('livebtn').onclick = () => {
       for (let i = 0; i < n; i++) out[i] = pcm[i * ch + c] / 32768;
     }
     const src = liveCtx.createBufferSource();
-    src.buffer = buf; src.connect(liveCtx.destination);
+    src.buffer = buf; src.connect(liveGain);
     const now = liveCtx.currentTime;
     if (liveAt < now + 0.05) liveAt = now + 0.3;      // (re)build a 0.3 s cushion
     src.start(liveAt);

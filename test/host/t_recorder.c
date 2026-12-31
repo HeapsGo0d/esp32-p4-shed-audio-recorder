@@ -919,9 +919,19 @@ static void b_wipe_card_keep_path(void)
 
 // ============ 5. starting without the memory or the tasks it needs ============================
 
+static void b_internal_memory_short(void)
+{
+    g.alloc_fail_aligned = 1;                                 // the internal memory refuses, the external does not
+    esp_err_t err = recorder_start();
+    CHECK(err == ESP_OK, "start-up failed although the external memory could hold the card-write buffer");
+    recorder_status_t r;
+    recorder_get_status(&r);
+    CHECK(r.running, "the recorder is not running");
+    CHECK(strstr(g.events, "external memory") != NULL, "nothing in the event history about it");
+}
 static void b_no_writer_buffer(void)
 {
-    g.alloc_fail_aligned = 1;
+    g.alloc_fail_aligned = 2;
     esp_err_t err = recorder_start();
     CHECK(err != ESP_OK, "start-up reported success without the card-write buffer");
     recorder_status_t r;
@@ -983,6 +993,7 @@ static const struct { const char *id, *what; boot_fn boots[3]; } cases[] = {
     { "5b", "the writer task cannot be created", { b_no_writer_task } },
     { "5c", "the capture task cannot be created", { b_no_capture_task } },
     { "5d", "a normal start, for comparison", { b_normal_start } },
+    { "5e", "internal memory short: the card-write buffer goes in the external memory", { b_internal_memory_short } },
 };
 
 int main(int argc, char **argv)

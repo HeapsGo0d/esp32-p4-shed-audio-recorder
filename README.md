@@ -110,6 +110,32 @@ piece must be speech before it is shown (5, 10, 20 or 40%; 10% as before). It re
 the marks on the card, so nothing is scanned again. At 20%, last night's 155 tick
 pieces between midnight and 07:00 become 7.
 
+## Loud moments and Boost
+
+Both are on the page only: nothing on the board or in the recordings changes.
+
+**Loud moments** are ten-second pieces whose loudest instant reaches a level chosen
+under the day chart ("Loud is": -40 to -6 dB, or off; -20 dB to begin with). They are
+drawn as a second row of ticks under the speech ticks, with their own Previous and Next
+buttons, and come from the loudness figures the chart already has, so nothing is
+scanned. Speech does not come into it: this is for a bang, a door or an engine, which
+the speech marks are now set to ignore. Pieces up to 30 seconds apart count as one
+moment. On 31 December 2026 (gain 0 dB, a quiet shed, the loudest instant -19 dB)
+there were 41 moments at -30 dB, 2 at -20 dB and none at -12 dB; the level that suits
+depends on the gain, so expect to set it once.
+
+**Boost** (in the player: +6 to +30 dB) makes playback and live listening louder in
+that browser, through a limiter so that a boosted bang is held down instead of
+distorting. It is the reason to record at a low gain: a quiet recording can be turned
+up afterwards, but one recorded too loud has lost what clipped, and at 12 dB the
+detector marked a ticking disk drive as speech all night.
+
+Tested in a headless desktop browser against the board: the moments match a count made
+by hand from the same figures, Next and Previous play from two seconds before each one
+across recordings, and the level after the gain rose by about 20 dB between +6 and
++24 dB (18 expected; the sound itself was changing). Not yet heard by a person, and not
+tried on a phone.
+
 ## Recent events
 
 The page's "Recent events" list is a short history of things worth knowing afterwards:
@@ -158,6 +184,23 @@ one step that takes internal memory regardless (the neural beamformer, 78 KB) ho
 downloads off until it has finished. Tasks whose stacks are in external memory must not
 read flash (that is why the models are loaded at start-up on the main task).
 
+The recorder's 64 KB card-write buffer is in internal memory. The chip can also write
+to the card straight from external memory, and the two were timed side by side on the
+board (31 December 2026, 1200 writes each, alternating, on the 128 GB card):
+
+| Buffer | Copy in | Write | Slowest |
+|---|---|---|---|
+| Internal | 0.72 ms | 14.07 ms | 151.6 ms (once; otherwise 18.5 ms) |
+| External | 1.28 ms | 16.55 ms | 48.0 ms |
+
+External memory costs about 3 ms more for each 64 KB, three times a second, which is
+of no consequence, and 196 blocks of the recording made during the test (half from each)
+showed no empty or repeated block and no step at the joins. The buffer stays internal,
+since internal memory is not short at present (107 to 133 KB at its lowest, no refused
+requests) and that path has months of running behind it; but if internal memory cannot
+supply it at start-up, the recorder now takes it from external memory and says so in
+Recent events, where before it would not have started.
+
 ## Not yet tested
 
 These behaviours are written but have not been exercised on the hardware:
@@ -184,7 +227,7 @@ These behaviours are written but have not been exercised on the hardware:
 
 `tools/host_tests.sh` builds the real `main/recorder.c` and `main/ota_confirm.c` for
 the PC, with stand-ins for the chip's libraries (`test/host/stubs`) and a temporary
-folder for the card, and runs 36 cases against them. No board or card is involved, and
+folder for the card, and runs 37 cases against them. No board or card is involved, and
 each "restart" in a case is a fresh process, so only the files and the settings memory
 carry over. They cover what cannot safely be provoked on the recording card:
 
@@ -202,9 +245,10 @@ carry over. They cover what cannot safely be provoked on the recording card:
 - **New firmware is kept only on evidence of recording** (4a to 4l): audio written and
   saved with its journal in that start-up, judged between 20 and 120 seconds after
   start-up. If going back fails, the firmware is left unapproved, not approved.
-- **Start-up fails cleanly without its memory or tasks** (5a to 5d).
+- **Start-up fails cleanly without its memory or tasks** (5a to 5e), and takes the
+  card-write buffer from external memory when the internal memory is short.
 
-Against the code as it stood at commit 610d7bf, 24 of the 36 fail; all pass now. These
+Against the code as it stood at commit 610d7bf, 24 of the first 36 fail; all pass now. These
 are simulations: they show the logic is right given how the card library is documented
 to behave. What is still unproven on the hardware is listed below.
 

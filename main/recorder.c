@@ -97,7 +97,7 @@ static uint64_t s_frames_written;
 static uint32_t s_boot_count, s_file_seq;
 static pending_t *s_pending;                 // MAX_PENDING entries, in external memory (13 KB that internal memory cannot spare)
 static int s_n_pending;
-static uint8_t *s_write_buf;                  // one card write's worth, in internal memory the card driver can use directly
+static uint8_t *s_write_buf;                  // one card write's worth: internal memory, or external if that is short
 static float s_mean_square[AUDIO_CHANNELS];
 static volatile StreamBufferHandle_t s_live_sink, s_speech_sink;
 static volatile uint32_t s_speech_missed;         // frames the speech marker was too far behind to take
@@ -1554,6 +1554,15 @@ esp_err_t recorder_start(void)
     }
     if (!s_write_buf) {
         s_write_buf = heap_caps_aligned_alloc(64, WRITE_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    }
+    if (!s_write_buf) {
+        // The card can be written from the external memory too (measured: about 3 ms slower
+        // for each 64 KB), so a shortage of internal memory need not stop the recording.
+        // 64 is that memory's cache line, which the card driver insists on.
+        s_write_buf = heap_caps_aligned_alloc(64, WRITE_CHUNK, MALLOC_CAP_SPIRAM);
+        if (s_write_buf) {
+            event_note("short of internal memory: the card is being written from the external memory");
+        }
     }
     if (!s_ring || !s_write_buf) {
         ESP_LOGE(TAG, "RESULT not enough memory to record (buffer %s, card-write buffer %s)", s_ring ? "ok" : "missing", s_write_buf ? "ok" : "missing");
