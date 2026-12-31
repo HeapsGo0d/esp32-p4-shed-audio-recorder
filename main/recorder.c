@@ -40,7 +40,6 @@ static const char *TAG = "recorder";
 
 #define WAV_HEADER     REC_WAV_HEADER         // one sector, so audio writes stay sector-aligned
 #define SLOW_WRITE_MS  2000                   // a card write this long is noted in the event history
-#define PLENTY_FREE_MB  2048                  // above this the card is not short of room: nothing is removed early
 #define NO_SEARCH_HOURS 6                     // after failing to find unbroken space, wait this long to look again
 #define SLOW_CHANGE_MS 10000                  // and so is a change of recording file this long
 #define RING_BYTES     (8 * 1024 * 1024)      // about 43 s of audio
@@ -88,6 +87,7 @@ static void ring_get(uint8_t *dst, size_t len)
 typedef struct {
     char path[96];
     int64_t start_us;                         // monotonic time of the file's first sample
+    int64_t wall_s;                           // or, if not 0, the clock time it started (known from the journal)
 } pending_t;
 
 static recorder_status_t s_st;
@@ -97,6 +97,7 @@ static uint64_t s_frames_written;
 static uint32_t s_boot_count, s_file_seq;
 static pending_t *s_pending;                 // MAX_PENDING entries, in external memory (13 KB that internal memory cannot spare)
 static int s_n_pending;
+static uint8_t *s_write_buf;                  // one card write's worth, in internal memory the card driver can use directly
 static float s_mean_square[AUDIO_CHANNELS];
 static volatile StreamBufferHandle_t s_live_sink, s_speech_sink;
 static volatile uint32_t s_speech_missed;         // frames the speech marker was too far behind to take
@@ -265,105 +266,265 @@ static bool finalize_partial(const char *path, uint32_t data_bytes)
 // The journal describes one recording, the current one. A recording whose length could
 // not be put right when it was closed would be forgotten as soon as the next one
 // started, and would then claim its full preallocated 15 minutes. So such recordings
-// are listed here, in the board's own settings memory rather than on the card that has
-// just refused a write, until a repair succeeds.
+// are noted until a repair succeeds: in the board's own settings memory (not on the
+// card that has just refused a write); if that will not take the note, in a small file
+// on the card; and if neither will, in memory, which lasts until the next restart and
+// is said plainly in the event history with the recording's name and true length.
 
 #define MAX_REPAIRS 4
+#define REPAIR_FILE REC_DIR "/repairs.txt"
 typedef struct {
     uint32_t data_bytes;
     char path[96];
+    uint32_t card;                       // serial number of the card it is on; 0 = not recorded
 } repair_t;
-static uint8_t s_repairs_waiting;        // how many are listed; saves looking when there are none
+#define REPAIR_OLD_SIZE offsetof(repair_t, card)   // notes written before the card was recorded
+static uint8_t s_repairs_waiting;        // something may be noted; saves looking when nothing is
+static repair_t s_ram_fix[MAX_REPAIRS];  // notes that could be kept nowhere else
 
+uint32_t card_serial(void);              // sdcard.c: 0 if the card does not say
+
+// 1 it is there, 0 the card says there is no such file, -1 the card would not say.
+// Only a clear "no such file" may ever be treated as absence.
+static int path_state(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        return 1;
+    }
+    return errno == ENOENT ? 0 : -1;
+}
+
+// One slot of the settings memory. ESP_ERR_NVS_NOT_FOUND means the slot is empty; any
+// other failure means it could not be read, which is not the same thing: a slot that
+// cannot be read may hold a note and must be neither reused nor cleared.
+static esp_err_t repair_slot_read(nvs_handle_t nvs, int i, repair_t *r)
+{
+    char key[16];
+    size_t len = sizeof(*r);
+    snprintf(key, sizeof(key), "fix%d", i);
+    memset(r, 0, sizeof(*r));
+    esp_err_t err = nvs_get_blob(nvs, key, r, &len);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (len != sizeof(*r) && len != REPAIR_OLD_SIZE) {
+        return ESP_FAIL;
+    }
+    if (len == REPAIR_OLD_SIZE) {
+        r->card = 0;
+    }
+    r->path[sizeof(r->path) - 1] = 0;
+    return ESP_OK;
+}
+
+// Note that a recording really holds data_bytes of audio. True if the note is somewhere
+// that survives a restart.
 static bool repair_remember(const char *path, uint32_t data_bytes)
 {
-    bool saved = false;
-    repair_t r = { .data_bytes = data_bytes }, old;
+    repair_t r = { .data_bytes = data_bytes, .card = card_serial() }, old;
     strlcpy(r.path, path, sizeof(r.path));
+    s_repairs_waiting = 1;
     nvs_handle_t nvs;
-    if (nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
-        ESP_LOGE(TAG, "RESULT could not list %s for repair", path);
-        return false;
+    if (nvs_open("recorder", NVS_READWRITE, &nvs) == ESP_OK) {
+        int slot = -1;
+        for (int i = 0; i < MAX_REPAIRS; i++) {
+            esp_err_t err = repair_slot_read(nvs, i, &old);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                slot = slot < 0 ? i : slot;
+            } else if (err == ESP_OK && strcmp(old.path, path) == 0 && (!old.card || old.card == r.card)) {
+                slot = i;                                     // already noted: refresh it
+                break;
+            }
+        }
+        bool saved = false;
+        if (slot >= 0) {
+            char key[16];
+            snprintf(key, sizeof(key), "fix%d", slot);
+            saved = nvs_set_blob(nvs, key, &r, sizeof(r)) == ESP_OK && nvs_commit(nvs) == ESP_OK;
+        }
+        nvs_close(nvs);
+        if (saved) {
+            return true;
+        }
     }
-    int slot = -1;
+    // The settings memory is full or would not take it: a line in a file on the card.
+    int fd = open(REPAIR_FILE, O_WRONLY | O_APPEND | O_CREAT, 0664);
+    if (fd >= 0) {
+        char line[128];
+        int n = snprintf(line, sizeof(line), "%u\t%s\n", (unsigned)data_bytes, path);
+        bool ok = write(fd, line, n) == n;
+        ok = fsync(fd) == 0 && ok;
+        ok = close(fd) == 0 && ok;
+        if (ok) {
+            ESP_LOGW(TAG, "RESULT %s is noted for repair in " REPAIR_FILE, path);
+            return true;
+        }
+    }
+    // Neither: keep it in memory and say so, with what would be needed to repair it by hand.
     for (int i = 0; i < MAX_REPAIRS; i++) {
-        char key[16];
-        size_t len = sizeof(old);
-        snprintf(key, sizeof(key), "fix%d", i);
-        if (nvs_get_blob(nvs, key, &old, &len) != ESP_OK) {
-            slot = slot < 0 ? i : slot;
-        } else if (strcmp(old.path, path) == 0) {
-            slot = i;                                         // already listed: refresh it
+        if (!s_ram_fix[i].path[0] || strcmp(s_ram_fix[i].path, path) == 0) {
+            s_ram_fix[i] = r;
             break;
         }
     }
-    if (slot >= 0) {
-        char key[16];
-        snprintf(key, sizeof(key), "fix%d", slot);
-        if (nvs_set_blob(nvs, key, &r, sizeof(r)) == ESP_OK && nvs_commit(nvs) == ESP_OK) {
-            s_repairs_waiting = 1;
-            saved = true;
-        }
-    }
-    if (!saved) {
-        ESP_LOGE(TAG, "RESULT could not list %s for repair%s", path, slot < 0 ? ": the list is full" : "");
-    }
-    nvs_close(nvs);
-    return saved;
+    const char *name = strncmp(path, REC_DIR "/", strlen(REC_DIR) + 1) == 0 ? path + strlen(REC_DIR) + 1 : path;
+    ESP_LOGE(TAG, "RESULT the repair of %s could not be noted anywhere lasting: it holds %u bytes of audio", path, (unsigned)data_bytes);
+    event_notef("not repaired, not listed: %s holds %u bytes", name, (unsigned)data_bytes);
+    return false;
 }
 
-// A listed recording has been given a new name: the list follows it.
-static void repair_renamed(const char *from, const char *to)
+// Carry out one note. 1: done, or nothing left to do, so the note can go. 0: keep it.
+static int repair_try(const repair_t *r)
 {
-    nvs_handle_t nvs;
-    if (!s_repairs_waiting || nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
-        return;
+    struct stat st;
+    if (stat(r->path, &st) != 0) {
+        return errno == ENOENT ? 1 : 0;                       // removed since; or the card would not say
+    }
+    if (st.st_size < (off_t)(WAV_HEADER + r->data_bytes)) {
+        // Shorter than the audio the note speaks of: not the recording the note was
+        // written about, or already cut further. Either way it is not to be touched.
+        ESP_LOGW(TAG, "%s is shorter than the %u bytes noted for it: left alone", r->path, (unsigned)r->data_bytes);
+        return 1;
+    }
+    if (!finalize_partial(r->path, r->data_bytes)) {
+        return 0;
+    }
+    event_notef("repaired a recording left unfinished earlier: kept %.0f s",
+                (double)r->data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
+    return 1;
+}
+
+// The notes in the file on the card: "bytes<TAB>path" a line. Returns how many remain.
+#define REPAIR_FILE_MAX 2048
+static int repair_file_pass(bool only_look, const char *look_for)
+{
+    int fd = open(REPAIR_FILE, O_RDONLY);
+    if (fd < 0) {
+        return errno == ENOENT ? 0 : 1;                       // the usual case: there is no such file
+    }
+    char *text = heap_caps_malloc(2 * (REPAIR_FILE_MAX + 1), MALLOC_CAP_SPIRAM), *kept = text + REPAIR_FILE_MAX + 1;
+    ssize_t got = text ? read(fd, text, REPAIR_FILE_MAX) : -1;
+    close(fd);
+    if (got < 0) {
+        free(text);
+        return 1;
+    }
+    text[got] = 0;
+    int left = 0;
+    size_t n_kept = 0;
+    for (char *line = text, *next; line && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next) {
+            *next++ = 0;
+        }
+        repair_t r = { 0 };
+        char *tab = strchr(line, '\t');
+        if (!tab || strlen(tab + 1) >= sizeof(r.path)) {
+            continue;
+        }
+        r.data_bytes = strtoul(line, NULL, 10);
+        strlcpy(r.path, tab + 1, sizeof(r.path));
+        if (only_look) {
+            left += strcmp(r.path, look_for) == 0;
+        } else if (!repair_try(&r)) {
+            left++;
+            if (n_kept + 128 < REPAIR_FILE_MAX) {
+                n_kept += snprintf(kept + n_kept, REPAIR_FILE_MAX - n_kept, "%u\t%s\n", (unsigned)r.data_bytes, r.path);
+            }
+        }
+    }
+    if (only_look || !left) {
+        if (!only_look) {
+            unlink(REPAIR_FILE);
+        }
+        free(text);
+        return left;
+    }
+    // Rewrite it with what remains. If that fails the old file stands, and the repairs
+    // already done are simply found done next time.
+    fd = open(REPAIR_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+    if (fd >= 0) {
+        if (write(fd, kept, n_kept) != (ssize_t)n_kept) {
+            ESP_LOGW(TAG, "could not rewrite " REPAIR_FILE);
+        }
+        fsync(fd);
+        close(fd);
+    }
+    free(text);
+    return left;
+}
+
+// Whether a recording is still waiting to be repaired. While it is, it is not renamed:
+// a note that names a file which has since moved would be dropped as "gone".
+static bool repair_is_listed(const char *path)
+{
+    if (!s_repairs_waiting) {
+        return false;
     }
     for (int i = 0; i < MAX_REPAIRS; i++) {
-        char key[16];
-        repair_t r;
-        size_t len = sizeof(r);
-        snprintf(key, sizeof(key), "fix%d", i);
-        if (nvs_get_blob(nvs, key, &r, &len) == ESP_OK && len == sizeof(r) && strncmp(r.path, from, sizeof(r.path)) == 0) {
-            strlcpy(r.path, to, sizeof(r.path));
-            nvs_set_blob(nvs, key, &r, sizeof(r));
-            nvs_commit(nvs);
+        if (strcmp(s_ram_fix[i].path, path) == 0) {
+            return true;
         }
     }
-    nvs_close(nvs);
+    bool listed = false;
+    nvs_handle_t nvs;
+    if (nvs_open("recorder", NVS_READONLY, &nvs) == ESP_OK) {
+        repair_t r;
+        for (int i = 0; i < MAX_REPAIRS && !listed; i++) {
+            listed = repair_slot_read(nvs, i, &r) == ESP_OK && strcmp(r.path, path) == 0 &&
+                     (!r.card || r.card == card_serial());
+        }
+        nvs_close(nvs);
+    }
+    return listed || repair_file_pass(true, path) > 0;
 }
 
-// Try the listed repairs again. Called at start-up and before each new recording.
+// Try the noted repairs again. Called at start-up and before each new recording.
 static void repair_listed(void)
 {
-    nvs_handle_t nvs;
-    if (!s_repairs_waiting || nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
+    if (!s_repairs_waiting) {
         return;
     }
     int left = 0;
-    for (int i = 0; i < MAX_REPAIRS; i++) {
-        char key[16];
-        repair_t r;
-        size_t len = sizeof(r);
-        struct stat st;
-        snprintf(key, sizeof(key), "fix%d", i);
-        if (nvs_get_blob(nvs, key, &r, &len) != ESP_OK || len != sizeof(r)) {
-            continue;
-        }
-        r.path[sizeof(r.path) - 1] = 0;
-        bool gone = stat(r.path, &st) != 0 && errno == ENOENT;   // removed, or renamed since: nothing to do here
-        if (gone || finalize_partial(r.path, r.data_bytes)) {
-            if (!gone) {
-                event_notef("repaired a recording left unfinished earlier: kept %.0f s",
-                            (double)r.data_bytes / (AUDIO_RATE_HZ * AUDIO_BYTES_PER_FRAME));
+    nvs_handle_t nvs;
+    if (nvs_open("recorder", NVS_READWRITE, &nvs) != ESP_OK) {
+        left++;                                               // cannot tell: look again next time
+    } else {
+        for (int i = 0; i < MAX_REPAIRS; i++) {
+            repair_t r;
+            esp_err_t err = repair_slot_read(nvs, i, &r);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                continue;
             }
-            nvs_erase_key(nvs, key);
-        } else {
-            left++;
+            if (err != ESP_OK) {
+                left++;                                       // unreadable is not empty
+                continue;
+            }
+            if (r.card && card_serial() && r.card != card_serial()) {
+                continue;                                     // about a recording on another card: kept for when it returns
+            }
+            if (repair_try(&r)) {
+                char key[16];
+                snprintf(key, sizeof(key), "fix%d", i);
+                nvs_erase_key(nvs, key);
+            } else {
+                left++;
+            }
+        }
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    left += repair_file_pass(false, NULL);
+    for (int i = 0; i < MAX_REPAIRS; i++) {
+        if (s_ram_fix[i].path[0]) {
+            if (repair_try(&s_ram_fix[i])) {
+                s_ram_fix[i].path[0] = 0;
+            } else {
+                left++;
+            }
         }
     }
-    nvs_commit(nvs);
-    nvs_close(nvs);
     s_repairs_waiting = left > 0;
 }
 
@@ -397,18 +558,42 @@ static time_t wall_time_of(int64_t start_us)
     return ((int64_t)now.tv_sec * 1000000 + now.tv_usec - (esp_timer_get_time() - start_us)) / 1000000;
 }
 
-static bool dated_path(time_t t, char *out, size_t len)
+// The dated name for a recording that started at t. Two recordings can start in the same
+// second (the clock stepping back, a restart within the second); the later ones get
+// "-1", "-2"... before ".wav", which sorts after the plain name and reads the same
+// everywhere a start time is taken from a name.
+#define MAX_SAME_SECOND 9
+static void dated_name(time_t t, int n, char *out, size_t len)
 {
     struct tm tm;
     localtime_r(&t, &tm);
-    char day[16], stamp[32];
+    char day[16], stamp[32], extra[8] = "";
     strftime(day, sizeof(day), "%Y-%m-%d", &tm);
     strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%S%z", &tm);   // offset in the name: unique across DST changes
     snprintf(out, len, REC_DIR "/%s", day);
     mkdir(out, 0775);
-    snprintf(out, len, REC_DIR "/%s/%s.wav", day, stamp);
-    struct stat st;
-    return stat(out, &st) != 0;                               // never overwrite an existing recording
+    if (n) {
+        snprintf(extra, sizeof(extra), "-%d", n);
+    }
+    snprintf(out, len, REC_DIR "/%s/%s%s.wav", day, stamp, extra);
+}
+
+// A dated name that is free, for renaming a recording to. False if every candidate is
+// taken or the card would not say: a name is free only when the card says clearly that
+// there is no such file.
+static bool dated_path(time_t t, char *out, size_t len)
+{
+    for (int n = 0; n <= MAX_SAME_SECOND; n++) {
+        dated_name(t, n, out, len);
+        int state = path_state(out);
+        if (state == 0) {
+            return true;
+        }
+        if (state < 0) {
+            return false;
+        }
+    }
+    return false;
 }
 
 // Rename a recording, taking its "protected" marker with it.
@@ -420,6 +605,9 @@ static int rename_recording(const char *from, const char *to)
     // behind is a marker with no recording, which protects nothing and harms nothing.
     char keep_from[112], keep_to[112];
     struct stat st;
+    if (repair_is_listed(from)) {
+        return -1;                                            // repaired first, renamed afterwards
+    }
     snprintf(keep_from, sizeof(keep_from), "%s.keep", from);
     snprintf(keep_to, sizeof(keep_to), "%s.keep", to);
     bool is_protected = stat(keep_from, &st) == 0;
@@ -444,7 +632,6 @@ static int rename_recording(const char *from, const char *to)
     if (is_protected) {
         unlink(keep_from);
     }
-    repair_renamed(from, to);
     return 0;
 }
 
@@ -459,7 +646,8 @@ static void rename_pending(void)
     for (int i = 0; i < s_n_pending; i++) {
         char to[96];
         struct stat st;
-        if (dated_path(wall_time_of(s_pending[i].start_us), to, sizeof(to)) && rename_recording(s_pending[i].path, to) == 0) {
+        time_t began = s_pending[i].wall_s ? (time_t)s_pending[i].wall_s : wall_time_of(s_pending[i].start_us);
+        if (dated_path(began, to, sizeof(to)) && rename_recording(s_pending[i].path, to) == 0) {
             ESP_LOGI(TAG, "renamed %s -> %s", s_pending[i].path, to);
         } else if (stat(s_pending[i].path, &st) != 0 && errno == ENOENT) {
             ESP_LOGW(TAG, "%s is gone, nothing to rename", s_pending[i].path);
@@ -485,22 +673,18 @@ static void recover(void)
     if (!j.open) {
         return;
     }
-    struct stat st;
-    int found = stat(j.path, &st);
-    if (found != 0 && errno != ENOENT) {
+    int state = path_state(j.path);
+    bool repaired = false;
+    if (state < 0) {
         // The card would not say whether the file is there. Only "no such file" means
-        // there is nothing to repair; anything else is listed, to be tried again.
-        ESP_LOGE(TAG, "RESULT could not look at %s (errno %d): it holds %u bytes of audio and is listed for repair",
-                 j.path, errno, (unsigned)j.data_bytes);
+        // there is nothing to repair; anything else is noted, to be tried again.
+        ESP_LOGE(TAG, "RESULT could not look at %s (errno %d): it holds %u bytes of audio", j.path, errno, (unsigned)j.data_bytes);
         storage_failed("could not look at the recording interrupted by the last power cut");
-        if (!repair_remember(j.path, j.data_bytes)) {
-            event_note("a recording cut short by the restart could not be repaired or listed for repair");
-        }
+        repair_remember(j.path, j.data_bytes);
     }
-    if (found == 0) {
+    if (state == 1) {
         // The journal is about to be reused by the next recording, so this is the
-        // one chance to repair the interrupted file: try hard before giving up.
-        bool repaired = false;
+        // one chance to repair the interrupted file from it: try hard before giving up.
         for (int attempt = 0; attempt < 3 && !repaired; attempt++) {
             if (attempt) {
                 vTaskDelay(pdMS_TO_TICKS(500));
@@ -513,23 +697,25 @@ static void recover(void)
         }
         if (!repaired) {
             storage_failed("could not repair the recording interrupted by the last power cut");
-            // Leave a note so the damaged file can be found: its real length is in the log line below.
             ESP_LOGE(TAG, "RESULT %s is unrepaired: it holds %u bytes of audio after a %d-byte header",
                      j.path, (unsigned)j.data_bytes, WAV_HEADER);
             snprintf(s_st.last_fault, sizeof(s_st.last_fault), "not repaired after a power cut: %.38s", j.path + strlen(REC_DIR) + 1);
-            if (!repair_remember(j.path, j.data_bytes)) {
-                event_note("a recording cut short by the restart could not be repaired or listed for repair");
-            }
+            repair_remember(j.path, j.data_bytes);
         }
+    }
+    // Made before the clock was known, but the journal has when it started: give it its
+    // dated name. One still waiting for repair is renamed once that is done, as is one
+    // that cannot be renamed now; the start time goes with it, since the journal moves on.
+    bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
+    if (state != 0 && unsynced && j.start_wall_s && j.data_bytes >= AUDIO_BYTES_PER_FRAME) {
         char to[96] = "";
-        bool unsynced = strncmp(j.path, UNSYNCED_DIR, strlen(UNSYNCED_DIR)) == 0;
-        if (stat(j.path, &st) == 0 && unsynced) {
-            if (j.start_wall_s && dated_path(j.start_wall_s, to, sizeof(to)) && rename_recording(j.path, to) == 0) {
-                ESP_LOGI(TAG, "renamed %s -> %s", j.path, to);
-            } else {
-                ESP_LOGW(TAG, "could not date %s (start %lld, target '%s', errno %d)",
-                         j.path, (long long)j.start_wall_s, to, errno);
-            }
+        if (repaired && dated_path(j.start_wall_s, to, sizeof(to)) && rename_recording(j.path, to) == 0) {
+            ESP_LOGI(TAG, "renamed %s -> %s", j.path, to);
+        } else if (s_n_pending < MAX_PENDING) {
+            ESP_LOGW(TAG, "%s will be given its dated name later", j.path);
+            strlcpy(s_pending[s_n_pending].path, j.path, sizeof(s_pending[0].path));
+            s_pending[s_n_pending].start_us = 0;
+            s_pending[s_n_pending++].wall_s = j.start_wall_s;
         }
     }
     journal_write(false, j.path, j.data_bytes, j.start_wall_s);
@@ -764,9 +950,10 @@ void recorder_oldest(char *out, size_t len)
     find_oldest(out, len);
 }
 
-// With one_more, deletes the oldest recording even if the card reports enough room:
-// used when the free space is there but in pieces (see open_next_file).
-static void make_room(bool one_more)
+// Removes the oldest unprotected recordings, but only while a fresh reading from the
+// card says there is not room for two more. Nothing is ever removed on a guess: not on
+// a reading that failed, and not because space could not be reserved in one piece.
+static void make_room(void)
 {
     // Keep room for the new file plus one more, so preallocation always finds contiguous space.
     const uint64_t need = 2ULL * (WAV_HEADER + FILE_DATA_BYTES) + 64ULL * 1024 * 1024;
@@ -786,10 +973,9 @@ static void make_room(bool one_more)
 #if CONFIG_SHED_TEST_MAX_FILES > 0
         over_limit = count_recordings() >= CONFIG_SHED_TEST_MAX_FILES;
 #endif
-        if (free_bytes >= need && !over_limit && !one_more) {
+        if (free_bytes >= need && !over_limit) {
             return;                                           // the usual case: nothing to look for
         }
-        one_more = false;
         char oldest[128];
         int64_t t1 = esp_timer_get_time();
         if (find_oldest(oldest, sizeof(oldest)) < 0) {
@@ -939,67 +1125,71 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     // when the free space is in pieces the search fails, and takes about 7 seconds to
     // do so. That state lasts for days (recordings written in pieces leave pieces behind
     // when they are removed), so after a failure the search is left alone for a while
-    // and recordings are written as ordinary growing files in the meantime.
+    // and recordings are written as ordinary growing files in the meantime. Nothing is
+    // deleted to help the search: a refusal can mean other things than "no unbroken
+    // space", and recordings go only when the card is measurably short of room.
     static int64_t no_search_until;
-    static bool oldest_first;                 // removing the oldest first is what made a place last time
     bool search = t0 >= no_search_until;
-    make_room(false);
-    // Removing a recording before it has to go is only for a card that is short of
-    // room. With plenty free (recordings deleted by hand, say) nothing goes early.
-    bool tight = s_st.card_free_mb < PLENTY_FREE_MB;
-    if (!tight) {
-        oldest_first = false;
-    } else if (search && oldest_first) {
-        make_room(true);
-    }
+    make_room();
     int64_t t1 = esp_timer_get_time();
     // The next sample to be written was captured this long ago: whatever is still
     // waiting in the buffer. Working back from now, rather than counting samples
     // from start-up, keeps names right even if audio was ever lost.
     *start_us = esp_timer_get_time() - (int64_t)(ring_used() / AUDIO_BYTES_PER_FRAME) * 1000000 / AUDIO_RATE_HZ;
-    bool dated = clock_is_synced() && dated_path(wall_time_of(*start_us), path, len);
-    if (!dated) {
-        mkdir(UNSYNCED_DIR, 0775);
-        snprintf(path, len, UNSYNCED_DIR "/b%04u_%04u.wav", (unsigned)s_boot_count, (unsigned)++s_file_seq);
+    time_t began = wall_time_of(*start_us);
+    bool dated = clock_is_synced();
+    // The file is made here and only here, and only if no file of that name exists: the
+    // card itself refuses otherwise (O_EXCL), so an existing recording cannot be opened,
+    // overwritten or later tidied away, whatever a look at the card beforehand said.
+    // A name already taken moves on to the next; any other refusal ends this attempt
+    // with nothing touched, to be tried again shortly.
+    int made = -1;
+    for (int n = 0; n <= MAX_SAME_SECOND && made < 0; n++) {
+        if (dated) {
+            dated_name(began, n, path, len);
+        } else {
+            mkdir(UNSYNCED_DIR, 0775);
+            snprintf(path, len, UNSYNCED_DIR "/b%04u_%04u.wav", (unsigned)s_boot_count, (unsigned)++s_file_seq);
+        }
+        made = open(path, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (made < 0 && errno != EEXIST) {
+            break;
+        }
     }
+    if (made < 0) {
+        storage_failed("could not create a new recording");
+        return -1;
+    }
+    close(made);
     bool reserved = true;
     if (search) {
-        // This call answers 0 or -1 with the reason in errno; EACCES is the card saying
-        // there is no unbroken stretch that long. Any other failure (no memory, a card
-        // error) says nothing about space: nothing is removed and nothing is concluded.
         errno = 0;
         reserved = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true) == ESP_OK;
-        bool no_space = !reserved && errno == EACCES;
-        if (!reserved && !no_space) {
-            ESP_LOGW(TAG, "could not reserve space for the next recording (errno %d), using a growing file", errno);
-        }
-        if (no_space && tight && no_search_until == 0 && !oldest_first) {
-            // The first failure: the oldest recording is often one whole piece, so
-            // removing it may make a place, and if it does the oldest goes first from
-            // then on. Later failures do not try this, which keeps them to one search.
-            ESP_LOGW(TAG, "no unbroken space for the next recording: removing the oldest to make some");
-            make_room(true);
-            errno = 0;
-            reserved = esp_vfs_fat_create_contiguous_file(SD_MOUNT_POINT, path, WAV_HEADER + FILE_DATA_BYTES, true) == ESP_OK;
-            no_space = !reserved && errno == EACCES;
-            oldest_first = reserved;
-        }
-        if (no_space) {
-            ESP_LOGW(TAG, "no unbroken space, using growing files for the next %d hours", NO_SEARCH_HOURS);
+        if (!reserved) {
+            int why = errno;                                  // EACCES is the usual one: no unbroken stretch that long
+            ESP_LOGW(TAG, "space not reserved (errno %d), using growing files for the next %d hours", why, NO_SEARCH_HOURS);
             if (no_search_until == 0) {
-                event_note("no unbroken space on the card: recordings are being written in pieces");
+                if (why == EACCES) {
+                    event_note("no unbroken space on the card: recordings are being written in pieces");
+                } else {
+                    event_notef("could not reserve space on the card (error %d): recordings are being written in pieces", why);
+                }
             }
             no_search_until = esp_timer_get_time() + NO_SEARCH_HOURS * 3600LL * 1000000;
-            oldest_first = true;              // the next look, hours from now, is one search after removing the oldest
-        } else if (reserved && no_search_until != 0) {
+        } else if (no_search_until != 0) {
             event_note("unbroken space on the card again: recordings are whole once more");
             no_search_until = 0;
         }
     }
     int64_t t2 = esp_timer_get_time();
-    int fd = open(path, O_WRONLY | O_CREAT, 0664);
+    int fd = open(path, O_WRONLY);                            // no O_CREAT: it must be the file made above
     if (fd < 0) {
-        ESP_LOGE(TAG, "cannot open %s: errno %d", path, errno);
+        storage_failed("a new recording could not be opened for writing");
+        // Ours, and holding no audio. If it cannot be removed now it is noted, so that it
+        // does not stay behind as a full-length recording of nothing.
+        if (unlink(path) != 0 && errno != ENOENT) {
+            repair_remember(path, 0);
+        }
         return -1;
     }
     repair_listed();
@@ -1008,7 +1198,9 @@ static int open_next_file(char *path, size_t len, int64_t *start_us, bool *unsyn
     if (write(fd, h, sizeof(h)) != sizeof(h) || !journal_write(true, path, 0, dated ? wall_time_of(*start_us) : 0)) {
         storage_failed("could not start a new recording");
         close(fd);
-        unlink(path);
+        if (unlink(path) != 0 && errno != ENOENT) {           // made by this attempt, so it is ours to remove
+            repair_remember(path, 0);
+        }
         return -1;
     }
     strlcpy(s_st.current_file, path, sizeof(s_st.current_file));
@@ -1185,7 +1377,7 @@ esp_err_t recorder_pause(int minutes)
 
 static void writer_task(void *arg)
 {
-    uint8_t *buf = heap_caps_aligned_alloc(64, WRITE_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    uint8_t *buf = s_write_buf;                               // made in recorder_start, which does not start without it
     char path[96] = "";
     int fd = -1;
     bool unsynced_name = false;
@@ -1212,6 +1404,7 @@ static void writer_task(void *arg)
                     close_early(path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
                     if (unsynced_name && in_file >= AUDIO_BYTES_PER_FRAME && s_n_pending < MAX_PENDING) {
                         strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
+                        s_pending[s_n_pending].wall_s = 0;
                         s_pending[s_n_pending++].start_us = file_start_us;
                     }
                     s_st.current_file[0] = 0;
@@ -1267,6 +1460,7 @@ static void writer_task(void *arg)
             close_early(path, in_file, clock_is_synced() ? wall_time_of(file_start_us) : 0);
             if (unsynced_name && in_file >= AUDIO_BYTES_PER_FRAME && s_n_pending < MAX_PENDING) {
                 strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
+                s_pending[s_n_pending].wall_s = 0;
                 s_pending[s_n_pending++].start_us = file_start_us;
             }
             s_st.current_file[0] = 0;
@@ -1296,6 +1490,7 @@ static void writer_task(void *arg)
             s_st.files_completed++;
             if (unsynced_name && s_n_pending < MAX_PENDING) {
                 strlcpy(s_pending[s_n_pending].path, path, sizeof(s_pending[0].path));
+                s_pending[s_n_pending].wall_s = 0;
                 s_pending[s_n_pending++].start_us = file_start_us;
             }
             s_st.current_file[0] = 0;
@@ -1352,18 +1547,37 @@ esp_err_t recorder_start(void)
     repair_listed();
     recover();
 
-    s_ring = heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM);
+    // Everything the two tasks need is made, and checked, before either is started:
+    // a recorder that reports itself running must be able to record.
     if (!s_ring) {
+        s_ring = heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM);
+    }
+    if (!s_write_buf) {
+        s_write_buf = heap_caps_aligned_alloc(64, WRITE_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    }
+    if (!s_ring || !s_write_buf) {
+        ESP_LOGE(TAG, "RESULT not enough memory to record (buffer %s, card-write buffer %s)", s_ring ? "ok" : "missing", s_write_buf ? "ok" : "missing");
+        event_note("recording could not start: not enough memory");
         return ESP_ERR_NO_MEM;
     }
     esp_err_t err = audio_src_start();
     if (err != ESP_OK) {
         return err;
     }
-    s_st.running = true;
     ESP_LOGI(TAG, "boot %u, source: %s, %d s files", (unsigned)s_boot_count, audio_src_name(), CONFIG_SHED_FILE_SECONDS);
-    xTaskCreatePinnedToCore(writer_task, "rec_write", 8192, NULL, 10, NULL, 1);
-    xTaskCreatePinnedToCore(capture_task, "rec_capture", 4096, NULL, 20, NULL, 1);
+    TaskHandle_t writer = NULL;
+    if (xTaskCreatePinnedToCore(writer_task, "rec_write", 8192, NULL, 10, &writer, 1) != pdPASS) {
+        ESP_LOGE(TAG, "RESULT the card-writing task could not be created");
+        event_note("recording could not start: not enough memory for its tasks");
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreatePinnedToCore(capture_task, "rec_capture", 4096, NULL, 20, NULL, 1) != pdPASS) {
+        vTaskDelete(writer);                                  // nothing has been captured, so it has written nothing
+        ESP_LOGE(TAG, "RESULT the capture task could not be created");
+        event_note("recording could not start: not enough memory for its tasks");
+        return ESP_ERR_NO_MEM;
+    }
+    s_st.running = true;
     return ESP_OK;
 }
 

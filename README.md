@@ -169,7 +169,9 @@ These behaviours are written but have not been exercised on the hardware:
 - The recording watchdog's 15-minute and 6-hour steps (the 3 and 5 minute steps, and the count clearing after ten healthy minutes, are tested).
 - Protection following a recording through a rename (a second marker is made under the new name before the move; needs a protected, undated recording and an injected failure).
 - The marks list refusing changes when its recovery fails, and a recording that could not be closed properly at a pause or failed write being repaired at the next start (both need card faults injected).
-- The list of recordings still to be repaired (kept in the board's settings memory when a recording cannot be closed properly, retried at start-up and before each new recording): compiled, never exercised, as it needs a card fault injected.
+- The notes of recordings still to be repaired, the refusal to overwrite an existing recording, and the firmware-update check: tested on the PC (see "Tests on the PC"), never exercised on the board, as they need card faults or a failed update.
+- A repair noted only in memory is lost at a restart (settings memory and card both refusing the note at once); the recording then claims its full length. Recent events gives its name and true byte count.
+- If start-up fails after the microphones have been started (no memory for a task), they are left running unread until the next restart.
 - Moving to a stronger access point while running (when the signal stays below -75 dBm and one 12 dB stronger is on offer). Joining the strongest at start-up is tested.
 - Stereo live listening has been measured with a script (both channels, real time) but not heard in a browser.
 - The event history under a failing card (it has its own task so that it cannot hold up the watchdog).
@@ -177,6 +179,34 @@ These behaviours are written but have not been exercised on the hardware:
 - Speech enhancement on real speech: it runs and the outputs are sane, but nobody has yet listened to judge which version is best.
 - A card full of protected recordings, and a day folder holding more than 256 protected recordings (the search then asks the card about each one, which is slower).
 - A download that stalls, retries for 30 seconds and then gives up.
+
+## Tests on the PC
+
+`tools/host_tests.sh` builds the real `main/recorder.c` and `main/ota_confirm.c` for
+the PC, with stand-ins for the chip's libraries (`test/host/stubs`) and a temporary
+folder for the card, and runs 36 cases against them. No board or card is involved, and
+each "restart" in a case is a fresh process, so only the files and the settings memory
+carry over. They cover what cannot safely be provoked on the recording card:
+
+- **An existing recording is never overwritten or removed** (1a to 1e). A new recording
+  is created with the card's own "only if it does not exist" check, so a name that is
+  taken moves on to `...-1.wav`, and only a file made by that attempt is ever tidied away.
+- **Recordings are deleted only on a fresh reading that the card is short of room**
+  (2a to 2f). Nothing is removed because space could not be reserved in one piece, nor
+  on a reading that failed.
+- **The true length of a recording that could not be closed survives** (3a to 3i): noted
+  in the settings memory, or failing that in `rec/repairs.txt` on the card, or failing
+  that in memory with the name and byte count in Recent events. A recording waiting for
+  repair is not renamed until it is repaired, and a note made for one card is not applied
+  to another.
+- **New firmware is kept only on evidence of recording** (4a to 4l): audio written and
+  saved with its journal in that start-up, judged between 20 and 120 seconds after
+  start-up. If going back fails, the firmware is left unapproved, not approved.
+- **Start-up fails cleanly without its memory or tasks** (5a to 5d).
+
+Against the code as it stood at commit 610d7bf, 24 of the 36 fail; all pass now. These
+are simulations: they show the logic is right given how the card library is documented
+to behave. What is still unproven on the hardware is listed below.
 
 ## When the card is full
 
@@ -193,13 +223,9 @@ Now the search reads only the oldest day's folder and learns which recordings ar
 protected from the folder listing (56 ms on the same card), it is skipped when the
 card has room, and the buffer holds 43 seconds. One slower case remains: when the
 free space is in pieces (recordings cut short by restarts leave gaps), looking for an
-unbroken stretch takes about 7 seconds and finds none. The first time, the oldest
-recording is removed and the search repeated; if that makes a place, the oldest is
-removed first from then on and a change takes about a second. A recording is only
-ever removed early like this while the card has under 2 GB free and the card's answer
-was "no unbroken stretch"; a failure for any other reason removes nothing.
+unbroken stretch takes about 7 seconds and finds none.
 
-If it does not, the recorder stops looking for 6 hours and writes ordinary growing
+When that happens the recorder stops looking for 6 hours and writes ordinary growing
 files, which fit into the pieces. A 50-hour run (28 to 30 December 2026) showed why:
 the recordings then being removed had themselves been written in pieces a week
 earlier, so removing them never left an unbroken stretch, and every change for

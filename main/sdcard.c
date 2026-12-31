@@ -14,6 +14,8 @@ static const char *TAG = "sdcard";
 static sdmmc_card_t *s_card;
 
 sdmmc_card_t *sdcard_get(void) { return s_card; }
+// The card's serial number, to tell one card from another; 0 before a card is mounted.
+uint32_t card_serial(void) { return s_card ? s_card->cid.serial : 0; }
 
 esp_err_t sdcard_mount(void)
 {

@@ -12,3 +12,4 @@ c6_firmware/sdkconfig
 c6_firmware/managed_components/
 c6_firmware/dependencies.lock
 sdkconfig.testauth
+test/host/before/
