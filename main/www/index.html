@@ -117,7 +117,7 @@ details.more dd { margin: 0; }
       <div class="uselegend"><span><b style="background:var(--accent)"></b>Recordings</span><span><b style="background:var(--warn)"></b>Protected</span><span><b style="background:var(--line)"></b>Free</span></div>
     </div>
     <details class="more" id="more"><summary>More details</summary><dl id="moredl"></dl></details>
-    <details class="more" id="evt"><summary>Recent events</summary><div id="evtlist"></div></details>
+    <details class="more" id="evt"><summary>Recent events</summary><div id="evtlist"></div><p style="font-size:14px">Keep a copy: <a href="/api/log?which=events" download>whole event history</a> · <a href="/api/log?which=crash" download>crash details</a></p></details>
     <div class="pausebar" id="pausebar">
       <select id="pausefor" aria-label="Pause length">
         <option value="60">Pause for 1 hour</option>
@@ -406,19 +406,27 @@ $('fwsend').onclick = () => {
   const f = $('fwfile').files[0];
   if (!f) { say('fwmsg', 'Choose the firmware file first.', true); return; }
   if (!confirm(`Install ${f.name} (${(f.size / 1048576).toFixed(1)} MB)?`)) return;
-  const before = lastStatus && lastStatus.build;
+  const before = lastStatus && lastStatus.fw_id;
   const x = new XMLHttpRequest();
   $('fwmeter').hidden = false; $('fwsend').disabled = true;
   x.upload.onprogress = e => { $('fwbar').style.width = (e.loaded / e.total * 100) + '%'; say('fwmsg', `Sending… ${Math.round(e.loaded / e.total * 100)}%`); };
   x.onerror = () => { say('fwmsg', 'The upload was interrupted. Nothing was changed.', true); $('fwsend').disabled = false; };
   x.onload = async () => {
     if (x.status !== 200) { say('fwmsg', 'Refused: ' + x.responseText + '. Nothing was changed.', true); $('fwsend').disabled = false; return; }
-    say('fwmsg', 'Installed. Restarting and checking it records (about 30 seconds)…');
-    await sleep(26000);                       // past the 20-second trial, so a fall-back has happened by now
-    const s = await waitForReturn();
+    say('fwmsg', 'Installed. Restarting and checking it records (half a minute, or up to two and a half if it is slow to start)…');
+    await sleep(20000);
+    // New firmware is on trial until it has saved audio to the card: usually about 25
+    // seconds, at most two minutes, after which the recorder goes back by itself. Nothing
+    // is announced until the trial is over one way or the other.
+    let s = await waitForReturn();
+    for (let i = 0; s && s.fw_trial && i < 75; i++) {
+      await sleep(2000);
+      s = await api('/api/status').catch(() => null) || await waitForReturn();
+    }
     $('fwsend').disabled = false; $('fwmeter').hidden = true;
     if (!s) say('fwmsg', 'The recorder has not come back yet. Give it a minute and reload.', true);
-    else if (s.build === before) say('fwmsg', 'The new firmware did not start properly, so the recorder went back to the previous one.', true);
+    else if (s.fw_trial) say('fwmsg', 'The new firmware is still being checked. Look at Recent events in a few minutes.', true);
+    else if (s.fw_id === before) say('fwmsg', 'The new firmware did not start properly, so the recorder went back to the previous one.', true);
     else say('fwmsg', `Updated. Now running firmware built ${s.build}.`);
     refreshStatus().catch(() => {});
   };

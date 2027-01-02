@@ -8,3 +8,5 @@
 void ota_register(httpd_handle_t srv);
 // "Dec 15 2026 17:40:02", the build time of the running firmware.
 const char *ota_build(void);
+// Eight characters that differ for every firmware, even two built in the same second.
+const char *ota_id(void);

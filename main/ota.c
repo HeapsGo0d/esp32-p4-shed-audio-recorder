@@ -27,6 +27,16 @@ const char *ota_build(void)
     return build;
 }
 
+// A short name for this exact firmware (the start of its checksum). Two builds can carry
+// the same date and time, so this is what tells one from another.
+const char *ota_id(void)
+{
+    static char id[9];
+    const esp_app_desc_t *d = esp_app_get_description();
+    snprintf(id, sizeof(id), "%02x%02x%02x%02x", d->app_elf_sha256[0], d->app_elf_sha256[1], d->app_elf_sha256[2], d->app_elf_sha256[3]);
+    return id;
+}
+
 static void restart_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(1500));
@@ -107,7 +117,7 @@ static esp_err_t h_update(httpd_req_t *req)
     ESP_LOGW(TAG, "RESULT update written, restarting into it");
     event_note("firmware update received over Wi-Fi; restarting into it");
     events_flush();
-    xTaskCreate(restart_task, "restart", 2048, NULL, 5, NULL);
+    xTaskCreate(restart_task, "restart", 6144, NULL, 5, NULL);   // restarting shuts the Wi-Fi link down on this stack
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 

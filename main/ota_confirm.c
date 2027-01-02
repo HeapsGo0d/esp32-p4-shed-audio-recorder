@@ -14,6 +14,13 @@
 
 static const char *TAG = "ota";
 
+static volatile bool s_on_trial;
+
+bool ota_on_trial(void)
+{
+    return s_on_trial;
+}
+
 // Whether the card mounted the last time confirmed firmware started.
 static bool card_worked_before(void)
 {
@@ -109,7 +116,9 @@ static void confirm_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    s_on_trial = false;
     ESP_LOGI(TAG, "RESULT firmware confirmed good");
+    event_note("new firmware is recording: kept");
     remember_card(card_mounted);
     vTaskDelete(NULL);
 }
@@ -120,6 +129,7 @@ void ota_confirm_when_healthy(bool card_mounted)
     if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
         state == ESP_OTA_IMG_PENDING_VERIFY) {
         ESP_LOGW(TAG, "new firmware on trial: judged between %d and %d s from now", TRIAL_MIN_S, TRIAL_MAX_S);
+        s_on_trial = true;
         xTaskCreate(confirm_task, "ota_confirm", 6144, (void *)(uintptr_t)card_mounted, 3, NULL);
     } else {
         remember_card(card_mounted);

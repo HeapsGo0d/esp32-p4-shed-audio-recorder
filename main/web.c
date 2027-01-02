@@ -319,7 +319,7 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"written_mb\":%.1f,\"files_started\":%u,\"files_completed\":%u,\"files_deleted\":%u,"
         "\"overrun_frames\":%u,\"write_errors\":%u,\"storage_fault\":%s,\"max_write_ms\":%u,\"max_change_ms\":%u,\"sync_age_s\":%d,"
         "\"buffer_used_kb\":%u,\"buffer_high_water_kb\":%u,\"buffer_size_kb\":%u,"
-        "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,"
+        "\"card_free_mb\":%u,\"card_total_mb\":%u,\"file_seconds\":%d,\"fw_trial\":%s,\"fw_id\":\"%s\","
         "\"wifi_drops\":%u,\"wifi_rssi\":%d,\"ip\":\"%s\",\"hotspot\":%s,\"wifi_trial\":%d,"
         "\"build\":\"%s\",\"restart_reason\":\"%s\",\"free_heap_kb\":%u,\"min_free_heap_kb\":%u,\"internal_free_kb\":%u,\"internal_min_kb\":%u,\"internal_block_kb\":%u,\"alloc_fails\":%u,"
         "\"lost_buffer_frames\":%u,\"lost_card_frames\":%u,\"last_fault\":\"%s\",\"last_fault_age_s\":%d,"
@@ -331,7 +331,7 @@ static esp_err_t h_status(httpd_req_t *req)
         (unsigned)(r.overrun_frames + r.unsaved_frames), (unsigned)r.write_errors, r.storage_fault ? "true" : "false",
         (unsigned)r.max_write_ms, (unsigned)r.max_change_ms, r.last_sync_us ? (int)((esp_timer_get_time() - r.last_sync_us) / 1000000) : -1,
         (unsigned)(r.ring_used / 1024), (unsigned)(r.ring_high_water / 1024), (unsigned)(r.ring_size / 1024),
-        (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS,
+        (unsigned)r.card_free_mb, (unsigned)r.card_total_mb, CONFIG_SHED_FILE_SECONDS, ota_on_trial() ? "true" : "false", ota_id(),
         net_disconnect_count(), net_rssi(), net_ip(), net_hotspot_open() ? "true" : "false", (int)net_trial(),
         ota_build(), web_restart_reason(), hl.free_kb, hl.min_free_kb, hl.internal_free_kb, hl.internal_min_kb, hl.internal_block_kb, hl.alloc_fails,
         (unsigned)r.overrun_frames, (unsigned)r.unsaved_frames, fault,
@@ -1629,6 +1629,39 @@ static esp_err_t h_more(httpd_req_t *req)
 
 // ---- maintenance --------------------------------------------------------------------
 
+// GET /api/log?which=events|crash: the whole event history, or the crash details, as a
+// text file to keep (Recent events shows only the latest part).
+static esp_err_t h_log(httpd_req_t *req)
+{
+    REQUIRE_AUTH(req);
+    char q[32], which[8] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "which", which, sizeof(which));
+    }
+    bool crash = strcmp(which, "crash") == 0;
+    if (!crash && strcmp(which, "events") != 0) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "which=events or which=crash");
+    }
+    if (!crash) {
+        events_flush();                                       // so the file holds everything up to now
+    }
+    int fd = open(crash ? SD_MOUNT_POINT "/crash.log" : SD_MOUNT_POINT "/events.log", O_RDONLY);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", crash ? "attachment; filename=\"shed-crash.log\"" : "attachment; filename=\"shed-events.log\"");
+    if (fd < 0) {
+        return httpd_resp_sendstr(req, errno == ENOENT ? "" : "the card could not be read\n");
+    }
+    char *buf = malloc(2048);
+    ssize_t got;
+    esp_err_t err = buf ? ESP_OK : ESP_ERR_NO_MEM;
+    while (err == ESP_OK && (got = read(fd, buf, 2048)) > 0) {
+        err = httpd_resp_send_chunk(req, buf, got);
+    }
+    free(buf);
+    close(fd);
+    return err == ESP_OK ? httpd_resp_send_chunk(req, NULL, 0) : ESP_FAIL;
+}
+
 static void restart_task(void *arg)
 {
     event_note("restart asked for from the page");
@@ -1788,6 +1821,7 @@ static void register_all(httpd_handle_t srv)
         { .uri = "/enh/*", .method = HTTP_GET, .handler = h_rec_get },
         { .uri = "/api/enhance", .method = HTTP_GET, .handler = h_enh_get },
         { .uri = "/api/enhance", .method = HTTP_POST, .handler = h_enh_post },
+        { .uri = "/api/log", .method = HTTP_GET, .handler = h_log },
         { .uri = "/api/format", .method = HTTP_POST, .handler = h_format },
         { .uri = "/api/restart", .method = HTTP_POST, .handler = h_restart },
         { .uri = "/api/mic", .method = HTTP_GET, .handler = h_mic_get },

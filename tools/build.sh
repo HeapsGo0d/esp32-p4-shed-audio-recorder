@@ -15,4 +15,7 @@ if [ -f wifi.local ]; then
 fi
 for opt in "$@"; do [ -f "sdkconfig.$opt" ] && defaults="$defaults;sdkconfig.$opt"; done
 rm -f sdkconfig
+# The build date and time shown on the page are fixed when this one file is compiled,
+# so have it compiled afresh each time.
+rm -f build/esp-idf/esp_app_format/CMakeFiles/__idf_esp_app_format.dir/esp_app_desc.c.obj
 idf.py -DSDKCONFIG_DEFAULTS="$defaults" build

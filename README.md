@@ -41,6 +41,23 @@ Needs ESP-IDF v5.5 (developed on v5.5.6).
 
 Later updates can go over Wi-Fi: on the web page, Controller > Firmware update, and choose `build/shed_recorder.bin`.
 
+New firmware starts on trial. It is kept once it has saved audio to the card (about 22
+seconds after start-up on the board), and if it is not recording the previous firmware
+returns by itself. Tested on the board on 2 January 2027 by sending files to
+`/api/update` as the page does:
+
+| Sent | What happened | Recording missed |
+|---|---|---|
+| Good firmware (three times) | Restarted into it, on trial 20 to 24 s, then "new firmware is recording: kept" | About 4 s each |
+| Firmware built never to record | Restarted into it, judged at 20 s, "new firmware was not recording: going back to the previous one", restarted into the previous firmware, recording again | About 40 s |
+
+Each upload took about 33 seconds, during which recording carried on. The page waits
+for the trial to finish before it says which firmware is running, and tells two
+firmwares apart by a checksum (`fw_id` in the status), since two builds can carry the
+same date and time. Not tested: choosing the file and watching the messages in a
+browser (the page's own part), an upload cut off part-way, and new firmware that cannot
+mount the card.
+
 The on-board ESP32-C6 must run ESP-Hosted firmware matching the host (3.1.0). `c6_firmware/` builds it, and `tools/build.sh c6update` makes a host build that installs it over the internal link.
 
 ## Speech enhancement (experiment)
@@ -145,6 +162,22 @@ and password changes. It is kept in `/sdcard/events.log` (about the last thousan
 previous file is `events.old`), so it survives restarts. A fault that repeats is noted
 once every ten minutes rather than every time.
 
+Recent events shows the latest part. The whole history, and the crash details, can be
+downloaded from links under it (`/api/log?which=events` or `which=crash`); do that
+before formatting the card, which erases both.
+
+### Slow card writes on a full, fragmented card
+
+On 31 December 2026 to 2 January 2027 four single writes took about 6 seconds each,
+all while recordings were being written in pieces. Nothing was lost (the buffer holds
+43 seconds and peaked at 1.4 MB of 8). The likely cause, from the figures and not from
+a direct measurement: a growing file needs a new free cluster, the card library looks
+for one from where it last found one, and on a nearly full card that can mean reading
+the whole allocation table (7.6 MB on a 128 GB card with 64 KB clusters). That takes the
+same 6.6 seconds as the failed search for unbroken space, which reads the same table.
+Recordings made in one reserved piece do not allocate as they go, so a freshly
+formatted card should not show it.
+
 ### Crashes
 
 If the software crashes, the chip writes a record of it to its own flash (the 1 MB
@@ -212,7 +245,7 @@ These behaviours are written but have not been exercised on the hardware:
 - The recording watchdog's 15-minute and 6-hour steps (the 3 and 5 minute steps, and the count clearing after ten healthy minutes, are tested).
 - Protection following a recording through a rename (a second marker is made under the new name before the move; needs a protected, undated recording and an injected failure).
 - The marks list refusing changes when its recovery fails, and a recording that could not be closed properly at a pause or failed write being repaired at the next start (both need card faults injected).
-- The notes of recordings still to be repaired, the refusal to overwrite an existing recording, and the firmware-update check: tested on the PC (see "Tests on the PC"), never exercised on the board, as they need card faults or a failed update.
+- The notes of recordings still to be repaired and the refusal to overwrite an existing recording: tested on the PC (see "Tests on the PC"), never exercised on the board, as they need card faults or a failed update.
 - A repair noted only in memory is lost at a restart (settings memory and card both refusing the note at once); the recording then claims its full length. Recent events gives its name and true byte count.
 - If start-up fails after the microphones have been started (no memory for a task), they are left running unread until the next restart.
 - Moving to a stronger access point while running (when the signal stays below -75 dBm and one 12 dB stronger is on offer). Joining the strongest at start-up is tested.
