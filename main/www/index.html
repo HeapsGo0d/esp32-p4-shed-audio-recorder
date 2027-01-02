@@ -134,10 +134,10 @@ details.more dd { margin: 0; }
     <div class="banner" id="faultbanner" hidden>Card problem: the recorder could not save to the card just now. Recent audio may be missing. If this stays, the card may be failing or loose.</div>
     <div class="banner" id="hotbanner" hidden>The recorder is not on your Wi-Fi. Its setup hotspot is open; fix the details under Controller below.</div>
     <div class="card level">
-      <small><span id="levelname0">Left microphone (ICS-43434)</span><span id="leveltext0"></span></small>
+      <small><span id="levelname0">Left mic</span><span id="leveltext0" style="white-space:nowrap;font-variant-numeric:tabular-nums;margin-left:8px"></span></small>
       <div class="meter" role="img" aria-label="Left sound level"><i id="levelbar0"></i><u id="levelpeak0"></u></div>
       <div id="level1">
-        <small style="margin-top:10px"><span>Right microphone (ICS-43434)</span><span id="leveltext1"></span></small>
+        <small style="margin-top:10px"><span>Right mic</span><span id="leveltext1" style="white-space:nowrap;font-variant-numeric:tabular-nums;margin-left:8px"></span></small>
         <div class="meter" role="img" aria-label="Right sound level"><i id="levelbar1"></i><u id="levelpeak1"></u></div>
       </div>
     </div>
@@ -1142,7 +1142,7 @@ async function refreshLevel() {
   const l = await api('/api/level');
   const pct = db => Math.max(0, Math.min(100, (db + 60) / 60 * 100));
   $('level1').hidden = !l.stereo;                 // the on-board mic is a single microphone
-  $('levelname0').textContent = l.stereo ? 'Left microphone (ICS-43434)' : 'On-board microphone (MSM261DGT003)';
+  $('levelname0').textContent = l.stereo ? 'Left mic' : 'On-board mic';
   for (const ch of l.stereo ? [0, 1] : [0]) {
     $('levelbar' + ch).style.width = pct(l.rms_db[ch]) + '%';
     $('levelpeak' + ch).style.left = `calc(${pct(l.peak_db[ch])}% - 2px)`;
